@@ -1,0 +1,12 @@
+{
+  "parent": "minecraft:block/cube",
+  "textures": {
+    "particle": "economy_ld:block/auction_block_front",
+    "down": "economy_ld:block/auction_block_bottom",
+    "up": "economy_ld:block/auction_block_top",
+    "north": "economy_ld:block/auction_block_front",
+    "east": "economy_ld:block/auction_block_side",
+    "south": "economy_ld:block/auction_block_side",
+    "west": "economy_ld:block/auction_block_side"
+  }
+}

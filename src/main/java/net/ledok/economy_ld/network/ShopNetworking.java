@@ -12,12 +12,15 @@ import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RestockListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.SellItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.UpdateListingC2SPacket;
-import net.ledok.economy_ld.network.packet.s2c.ShopActionResultS2CPacket;
+import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity;
 import net.ledok.economy_ld.network.packet.s2c.ShopListingsSyncS2CPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
-import net.ledok.economy_ld.util.ItemStackSerializationUtil;
+import net.ledok.economy_ld.shop.ShopListing;
+import net.ledok.economy_ld.util.InventoryOps;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.List;
@@ -25,12 +28,16 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 public final class ShopNetworking {
+    /** Cap on operations per buy/sell packet — bulk buying goes through ops, not raw quantities. */
+    private static final int MAX_OPS = 64;
+    /** Upper bound on listing prices so fee/total math can never overflow a long. */
+    private static final long MAX_PRICE = 1_000_000_000_000L;
+
     private ShopNetworking() {
     }
 
     public static void registerPayloadTypes() {
         PayloadTypeRegistry.playS2C().register(ShopListingsSyncS2CPacket.TYPE, ShopListingsSyncS2CPacket.CODEC);
-        PayloadTypeRegistry.playS2C().register(ShopActionResultS2CPacket.TYPE, ShopActionResultS2CPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(BuyItemC2SPacket.TYPE, BuyItemC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(SellItemC2SPacket.TYPE, SellItemC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(AddListingC2SPacket.TYPE, AddListingC2SPacket.CODEC);
@@ -39,285 +46,277 @@ public final class ShopNetworking {
         PayloadTypeRegistry.playC2S().register(RestockListingC2SPacket.TYPE, RestockListingC2SPacket.CODEC);
     }
 
+    // Receiver bodies already run on the server thread; only DB future callbacks hop back with execute().
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(BuyItemC2SPacket.TYPE, (payload, context) -> {
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (menu == null) {
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.shop_closed");
                 return;
             }
-            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) -> {
-                if (error != null) {
-                    return;
-                }
-                listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresent(listing -> {
-                    int quantity = Math.max(1, payload.quantity());
-                    if (!menu.isAdminShop() && listing.stock() != null && listing.stock() < quantity) {
-                        context.server().execute(() -> sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                ShopActionResultS2CPacket.ActionType.OUT_OF_STOCK,
-                                listing.itemStack().getHoverName().getString(),
-                                quantity,
-                                listing.priceBuy() == null ? 0L : listing.priceBuy(),
-                                0L
-                        )));
-                        return;
-                    }
-                    EconomyManager.getInstance().buyItem(listing.id(), context.player().getUUID(), context.player().getName().getString(), quantity)
-                            .whenComplete((success, err2) -> context.server().execute(() -> {
-                                if (err2 != null) {
-                                    return;
-                                }
-                                if (Boolean.TRUE.equals(success)) {
-                                    ItemStack toGive = listing.itemStack().copyWithCount(quantity);
-                                    boolean added = context.player().getInventory().add(toGive);
-                                    if (!added && !toGive.isEmpty()) {
-                                        context.player().drop(toGive, false);
-                                    }
-                                    sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                            ShopActionResultS2CPacket.ActionType.BOUGHT,
-                                            listing.itemStack().getHoverName().getString(),
-                                            quantity,
-                                            listing.priceBuy() == null ? 0L : listing.priceBuy(),
-                                            0L
-                                    ));
-                                    syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                                    return;
-                                }
-
-                                EconomyManager.getInstance().getBalance(context.player().getUUID(), context.player().getName().getString())
-                                        .whenComplete((balance, balanceError) -> context.server().execute(() -> {
-                                            long currentBalance = balanceError == null && balance != null ? balance : 0L;
-                                            ShopActionResultS2CPacket.ActionType type = (!menu.isAdminShop() && listing.stock() != null && listing.stock() < quantity)
-                                                    ? ShopActionResultS2CPacket.ActionType.OUT_OF_STOCK
-                                                    : ShopActionResultS2CPacket.ActionType.INSUFFICIENT_FUNDS;
-                                            sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                                    type,
-                                                    listing.itemStack().getHoverName().getString(),
-                                                    quantity,
-                                                    listing.priceBuy() == null ? 0L : listing.priceBuy(),
-                                                    currentBalance
-                                            ));
+            // The packet's quantity is a count of OPERATIONS; item count and price
+            // are derived server-side from the listing so a modified client cannot
+            // buy more items than it pays for.
+            int ops = Math.max(1, Math.min(MAX_OPS, payload.quantity()));
+            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
+                    context.server().execute(() -> {
+                        if (error != null) {
+                            failed(context.player(), error, "Failed to load listings of shop " + menu.getShopId() + " for a purchase");
+                            return;
+                        }
+                        listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
+                            Component item = EcoNotices.item(listing.itemStack());
+                            if (listing.priceBuy() == null || listing.priceBuy() > MAX_PRICE) {
+                                staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_changed", item);
+                                return;
+                            }
+                            int perOp = Math.max(1, listing.perOp());
+                            long items = (long) perOp * ops;
+                            long price = listing.priceBuy() * ops;
+                            if (!menu.isAdminShop() && listing.stock() != null && listing.stock() < items) {
+                                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.out_of_stock",
+                                        item, EcoNotices.count(listing.stock()));
+                                return;
+                            }
+                            EconomyManager.getInstance().buyItem(listing.id(), context.player().getUUID(), context.player().getName().getString(), ops, perOp, listing.priceBuy())
+                                    .whenComplete((success, err2) -> context.server().execute(() -> {
+                                        if (err2 != null) {
+                                            failed(context.player(), err2, "Shop purchase failed on listing " + listing.id());
+                                            return;
+                                        }
+                                        if (Boolean.TRUE.equals(success)) {
+                                            long dropped = InventoryOps.giveOrMail(context.server(), context.player().getUUID(), listing.itemStack(), items);
+                                            playSuccess(context.player());
+                                            net.ledok.economy_ld.api.EconomyEvents.firePurchase(context.player(),
+                                                    menu.getShopId(), menu.isAdminShop(), listing.itemStack(), items, price);
+                                            EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.bought",
+                                                    EcoNotices.count(items), item, EcoNotices.money(price));
+                                            EcoNotices.droppedItems(context.player(), dropped);
                                             syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                                        }));
-                            }));
-                });
-            });
+                                            return;
+                                        }
+                                        explainBuyFailure(context.player(), menu, listing, perOp, items, price);
+                                    }));
+                        }, () -> staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_gone"));
+                    }));
         });
 
         ServerPlayNetworking.registerGlobalReceiver(SellItemC2SPacket.TYPE, (payload, context) -> {
-            context.server().execute(() -> {
-                ShopBrowseScreenHandler menu = activeMenu(context.player());
-                if (menu == null) {
-                    return;
-                }
-                EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
-                        context.server().execute(() -> {
-                            if (error != null) {
+            ShopBrowseScreenHandler menu = activeMenu(context.player());
+            if (menu == null) {
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.shop_closed");
+                return;
+            }
+            int ops = Math.max(1, Math.min(MAX_OPS, payload.quantity()));
+            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
+                    context.server().execute(() -> {
+                        if (error != null) {
+                            failed(context.player(), error, "Failed to load listings of shop " + menu.getShopId() + " for a sale");
+                            return;
+                        }
+                        listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
+                            Component item = EcoNotices.item(listing.itemStack());
+                            if (listing.priceSell() == null || listing.priceSell() > MAX_PRICE) {
+                                staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_changed", item);
                                 return;
                             }
-                            listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresent(listing -> {
-                                int quantity = Math.max(1, payload.quantity());
-                                int available = countMatchingItems(context.player(), listing.itemStack());
-                                if (available < quantity) {
-                                    sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                            ShopActionResultS2CPacket.ActionType.SHOP_FULL,
-                                            listing.itemStack().getHoverName().getString(),
-                                            quantity,
-                                            0L,
-                                            0L
-                                    ));
-                                    return;
-                                }
+                            int perOp = Math.max(1, listing.perOp());
+                            long itemsWanted = (long) perOp * ops;
+                            if (itemsWanted > Integer.MAX_VALUE) {
+                                return;
+                            }
+                            int items = (int) itemsWanted;
+                            long price = listing.priceSell() * ops;
 
-                                EconomyManager.getInstance().sellItem(listing.id(), context.player().getUUID(), context.player().getName().getString(), quantity)
-                                        .whenComplete((success, err2) -> context.server().execute(() -> {
-                                            if (err2 != null || !Boolean.TRUE.equals(success)) {
-                                                sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                                        ShopActionResultS2CPacket.ActionType.SHOP_FULL,
-                                                        listing.itemStack().getHoverName().getString(),
-                                                        quantity,
-                                                        0L,
-                                                        0L
-                                                ));
+                            // Take the items BEFORE crediting money. Removal happens
+                            // synchronously on the main thread, so a second sell packet
+                            // for the same items finds an empty inventory instead of
+                            // getting paid twice.
+                            int removed = InventoryOps.removeMatchingItems(context.player(), listing.itemStack(), items);
+                            if (removed < items) {
+                                long dropped = removed > 0
+                                        ? InventoryOps.giveOrDrop(context.player(), listing.itemStack(), removed)
+                                        : 0L;
+                                context.player().inventoryMenu.sendAllDataToRemote();
+                                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.not_enough",
+                                        EcoNotices.count(items), item);
+                                EcoNotices.droppedItems(context.player(), dropped);
+                                return;
+                            }
+                            context.player().inventoryMenu.sendAllDataToRemote();
+
+                            EconomyManager.getInstance().sellItem(listing.id(), context.player().getUUID(), context.player().getName().getString(), ops, perOp, listing.priceSell())
+                                    .whenComplete((success, err2) -> context.server().execute(() -> {
+                                        if (err2 != null || !Boolean.TRUE.equals(success)) {
+                                            // Sale failed — give the items back.
+                                            long dropped = InventoryOps.giveOrMail(context.server(), context.player().getUUID(), listing.itemStack(), items);
+                                            if (err2 != null) {
+                                                failed(context.player(), err2, "Shop sale failed on listing " + listing.id());
+                                                EcoNotices.droppedItems(context.player(), dropped);
                                                 return;
                                             }
-                                            int removed = removeMatchingItems(context.player(), listing.itemStack(), quantity);
-                                            if (removed < quantity && removed > 0) {
-                                                context.player().getInventory().add(listing.itemStack().copyWithCount(removed));
-                                            }
-                                            sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                                    ShopActionResultS2CPacket.ActionType.SOLD,
-                                                    listing.itemStack().getHoverName().getString(),
-                                                    quantity,
-                                                    listing.priceSell() == null ? 0L : listing.priceSell(),
-                                                    0L
-                                            ));
-                                            syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                                        }));
-                            });
-                        }));
-            });
+                                            explainSellFailure(context.player(), menu, listing, perOp, items, dropped);
+                                            return;
+                                        }
+                                        playSuccess(context.player());
+                                        EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.sold",
+                                                EcoNotices.count(items), item, EcoNotices.money(price));
+                                        syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                    }));
+                        }, () -> staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_gone"));
+                    }));
         });
 
         ServerPlayNetworking.registerGlobalReceiver(AddListingC2SPacket.TYPE, (payload, context) -> {
             ShopBrowseScreenHandler menu = activeMenu(context.player());
-            if (menu == null || !menu.isOwnerOrOperator()) {
-                context.server().execute(() -> context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.add.error.not_owner")));
+            if (!canManage(context.player(), menu)) {
                 return;
             }
             ItemStack item = ItemStack.parseOptional(context.player().registryAccess(), payload.itemNbt());
             if (item.isEmpty()) {
-                context.server().execute(() -> context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.add.error.empty_item")));
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.toast.invalid_item");
                 return;
             }
             Long buy = normalizePrice(payload.priceBuy());
             Long sell = normalizePrice(payload.priceSell());
             if (buy == null && sell == null) {
-                context.server().execute(() -> context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.add.error.no_price")));
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.no_price");
                 return;
             }
-            EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell, payload.perOp(), payload.buyCap())
+            EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()))
                     .whenComplete((ignored, error) -> context.server().execute(() -> {
                         if (error != null) {
-                            context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.add.error.failed", error.getMessage()));
+                            failed(context.player(), error, "Failed to add a listing to shop " + menu.getShopId());
                             return;
                         }
-                        context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.add.success"));
+                        playSuccess(context.player());
+                        EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.listing_added",
+                                EcoNotices.item(item));
                         syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
                     }));
         });
 
         ServerPlayNetworking.registerGlobalReceiver(UpdateListingC2SPacket.TYPE, (payload, context) -> {
             ShopBrowseScreenHandler menu = activeMenu(context.player());
-            if (menu == null || !menu.isOwnerOrOperator()) {
+            if (!canManage(context.player(), menu)) {
                 return;
             }
             Long buy = normalizePrice(payload.priceBuy());
             Long sell = normalizePrice(payload.priceSell());
             if (buy == null && sell == null) {
-                context.server().execute(() -> context.player().sendSystemMessage(Component.translatable("economy_ld.shop.listing.update.error.no_price")));
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.no_price");
                 return;
             }
-            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) -> {
-                if (error != null) {
-                    return;
-                }
-                listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresent(listing ->
-                        EconomyManager.getInstance().updateListing(listing.id(), buy, sell, payload.perOp(), payload.buyCap())
-                                .whenComplete((ignored, err2) -> context.server().execute(() -> {
-                                    if (err2 != null) {
-                                        return;
-                                    }
-                                    syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                                }))
-                );
-            });
+            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
+                    context.server().execute(() -> {
+                        if (error != null) {
+                            failed(context.player(), error, "Failed to load listings of shop " + menu.getShopId() + " for an update");
+                            return;
+                        }
+                        listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing ->
+                                EconomyManager.getInstance().updateListing(listing.id(), buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()))
+                                        .whenComplete((ignored, err2) -> context.server().execute(() -> {
+                                            if (err2 != null) {
+                                                failed(context.player(), err2, "Failed to update shop listing " + listing.id());
+                                                return;
+                                            }
+                                            playSuccess(context.player());
+                                            EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.listing_updated",
+                                                    EcoNotices.item(listing.itemStack()));
+                                            syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                        })),
+                                () -> staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_gone"));
+                    }));
         });
 
         ServerPlayNetworking.registerGlobalReceiver(RemoveListingC2SPacket.TYPE, (payload, context) -> {
-            context.server().execute(() -> {
-                ShopBrowseScreenHandler menu = activeMenu(context.player());
-                if (menu == null || !menu.isOwnerOrOperator()) {
-                    return;
-                }
-                EconomyManager manager = EconomyManager.getInstance();
-                manager.getListings(menu.getShopId()).whenComplete((listings, error) ->
-                        context.server().execute(() -> {
-                            if (error != null) {
-                                return;
-                            }
-                            listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresent(listing -> {
-                                long stock = listing.stock() == null ? 0L : listing.stock();
-                                Runnable removeAndSync = () -> manager.removeListing(listing.id())
-                                        .whenComplete((ignored, err2) -> context.server().execute(() -> {
-                                            if (err2 != null) {
-                                                return;
-                                            }
-                                            syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                                        }));
-
-                                if (stock <= 0L) {
-                                    removeAndSync.run();
-                                    return;
-                                }
-
-                                manager.getShop(menu.getShopId()).whenComplete((shopOpt, shopError) ->
-                                        context.server().execute(() -> {
-                                            if (shopError != null) {
-                                                EconomyLdMod.LOGGER.warn("Failed to load shop {} before removing listing {}",
-                                                        menu.getShopId(), listing.id(), shopError);
-                                                removeAndSync.run();
-                                                return;
-                                            }
-                                            if (shopOpt.isPresent() && shopOpt.get().ownerUuid() != null) {
-                                                ServerPlayer owner = context.server().getPlayerList().getPlayer(shopOpt.get().ownerUuid());
-                                                if (owner != null) {
-                                                    giveOrDrop(owner, listing.itemStack(), stock);
-                                                } else {
-                                                    EconomyLdMod.LOGGER.warn("Shop listing removed but owner {} is offline — {} x {} stock was lost",
-                                                            shopOpt.get().ownerUuid(), stock, listing.itemStack().getHoverName().getString());
-                                                }
-                                            }
-                                            removeAndSync.run();
-                                        }));
-                            });
-                        }));
-            });
+            ShopBrowseScreenHandler menu = activeMenu(context.player());
+            if (!canManage(context.player(), menu)) {
+                return;
+            }
+            ServerPlayer player = context.player();
+            // One transaction reads the stock and deletes the row, so a double click or a sale racing
+            // the removal can never hand the same stock out twice.
+            EconomyManager.getInstance().removeListingReturningStock(menu.getShopId(), payload.listingId())
+                    .whenComplete((removed, error) -> context.server().execute(() -> {
+                        if (error != null) {
+                            failed(player, error, "Failed to remove shop listing " + payload.listingId());
+                            return;
+                        }
+                        if (removed.isEmpty()) {
+                            staleListing(player, menu, "economy_ld.screen.shop.toast.listing_gone");
+                            return;
+                        }
+                        ShopListing listing = removed.get();
+                        long stock = listing.stock() == null ? 0L : Math.max(0L, listing.stock());
+                        long dropped = InventoryOps.giveOrMail(context.server(), player.getUUID(), listing.itemStack(), stock);
+                        Component item = EcoNotices.item(listing.itemStack());
+                        Component body = stock > 0L
+                                ? Component.translatable("economy_ld.screen.shop.toast.listing_removed.body_returned", item, EcoNotices.count(stock))
+                                : Component.translatable("economy_ld.screen.shop.toast.listing_removed.body", item);
+                        playSuccess(player);
+                        EcoNotices.toast(player, Severity.SUCCESS,
+                                Component.translatable("economy_ld.screen.shop.toast.listing_removed.title"), body);
+                        EcoNotices.droppedItems(player, dropped);
+                        syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                    }));
         });
 
         ServerPlayNetworking.registerGlobalReceiver(RestockListingC2SPacket.TYPE, (payload, context) -> {
             ShopBrowseScreenHandler menu = activeMenu(context.player());
-            if (menu == null || !menu.isOwnerOrOperator()) {
+            if (!canManage(context.player(), menu)) {
                 return;
             }
-            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) -> {
-                if (error != null) {
-                    return;
-                }
-                listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresent(listing ->
-                {
-                    int quantity = Math.max(1, payload.quantity());
-                    int removed = removeMatchingItems(context.player(), listing.itemStack(), quantity);
-                    if (removed < quantity) {
-                        if (removed > 0) {
-                            context.player().getInventory().add(listing.itemStack().copyWithCount(removed));
+            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
+                    // Inventory access must happen on the server main thread, not the DB executor.
+                    context.server().execute(() -> {
+                        if (error != null) {
+                            failed(context.player(), error, "Failed to load listings of shop " + menu.getShopId() + " for a restock");
+                            return;
                         }
-                        return;
-                    }
-                    EconomyManager.getInstance().restockListing(listing.id(), quantity)
-                            .whenComplete((success, err2) -> context.server().execute(() -> {
-                                if (err2 != null || !Boolean.TRUE.equals(success)) {
-                                    context.player().getInventory().add(listing.itemStack().copyWithCount(quantity));
-                                    return;
-                                }
+                        listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
+                            Component item = EcoNotices.item(listing.itemStack());
+                            int quantity = Math.max(1, payload.quantity());
+                            int removed = InventoryOps.removeMatchingItems(context.player(), listing.itemStack(), quantity);
+                            if (removed < quantity) {
+                                long dropped = removed > 0
+                                        ? InventoryOps.giveOrDrop(context.player(), listing.itemStack(), removed)
+                                        : 0L;
                                 context.player().inventoryMenu.sendAllDataToRemote();
-                                sendActionResult(context.player(), new ShopActionResultS2CPacket(
-                                        ShopActionResultS2CPacket.ActionType.RESTOCKED,
-                                        listing.itemStack().getHoverName().getString(),
-                                        quantity,
-                                        0L,
-                                        0L
-                                ));
-                                syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
-                            }));
-                }
-                );
-            });
+                                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.not_enough",
+                                        EcoNotices.count(quantity), item);
+                                EcoNotices.droppedItems(context.player(), dropped);
+                                return;
+                            }
+                            context.player().inventoryMenu.sendAllDataToRemote();
+                            EconomyManager.getInstance().restockListing(listing.id(), removed)
+                                    .whenComplete((success, err2) -> context.server().execute(() -> {
+                                        if (err2 != null || !Boolean.TRUE.equals(success)) {
+                                            long dropped = InventoryOps.giveOrMail(context.server(), context.player().getUUID(), listing.itemStack(), removed);
+                                            if (err2 != null) {
+                                                EconomyLdMod.LOGGER.warn("Failed to restock shop listing {}", listing.id(), err2);
+                                            }
+                                            reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.restock_failed");
+                                            EcoNotices.droppedItems(context.player(), dropped);
+                                            return;
+                                        }
+                                        playSuccess(context.player());
+                                        EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.restocked",
+                                                EcoNotices.count(removed), item);
+                                        syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                    }));
+                        }, () -> staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_gone"));
+                    }));
         });
     }
 
     public static void registerClientReceivers() {
         ClientPlayNetworking.registerGlobalReceiver(ShopListingsSyncS2CPacket.TYPE, (payload, context) ->
                 ShopClientState.setListings(payload.shopId(), payload.adminShop(), payload.ownerOrOperator(), payload.ownerLabel(), payload.openerBalance(), payload.listings()));
-        ClientPlayNetworking.registerGlobalReceiver(ShopActionResultS2CPacket.TYPE, (payload, context) ->
-                ShopClientState.setLastActionResult(payload));
     }
 
     public static void sendListingsSync(ServerPlayer player, ShopListingsSyncS2CPacket payload) {
         ServerPlayNetworking.send(player, payload);
-    }
-
-    private static void sendActionResult(ServerPlayer player, ShopActionResultS2CPacket packet) {
-        ServerPlayNetworking.send(player, packet);
     }
 
     public static void syncShop(ServerPlayer player, UUID shopId, boolean adminShop, boolean ownerOrOperator) {
@@ -326,11 +325,12 @@ public final class ShopNetworking {
         if (adminShop) {
             ownerLabelFuture = CompletableFuture.completedFuture("Server");
         } else {
+            // An unknown owner is sent as "" so the client shows it in its own language.
             ownerLabelFuture = manager.getShop(shopId).thenCompose(shop -> {
                 if (shop.isEmpty() || shop.get().ownerUuid() == null) {
-                    return CompletableFuture.completedFuture("Unknown");
+                    return CompletableFuture.completedFuture("");
                 }
-                return manager.getUsernameByUuid(shop.get().ownerUuid()).thenApply(name -> name.orElse("Unknown"));
+                return manager.getUsernameByUuid(shop.get().ownerUuid()).thenApply(name -> name.orElse(""));
             });
         }
 
@@ -350,95 +350,140 @@ public final class ShopNetworking {
     private record OwnerAndListings(String ownerLabel, List<net.ledok.economy_ld.shop.ShopListing> listings) {
     }
 
+    private record ListingsAndBalance(List<ShopListing> listings, long balance) {
+    }
+
+    /**
+     * Explains a {@code buyItem} that returned false from a fresh read of the listing and
+     * the buyer's balance. Mirrors the checks in {@code AbstractJdbcEconomyDatabase.buyItem}.
+     */
+    private static void explainBuyFailure(ServerPlayer player, ShopBrowseScreenHandler menu, ShopListing listing, int perOp, long items, long price) {
+        EconomyManager manager = EconomyManager.getInstance();
+        manager.getListings(menu.getShopId())
+                .thenCombine(manager.getBalance(player.getUUID(), player.getName().getString()),
+                        (listings, balance) -> new ListingsAndBalance(listings, balance == null ? 0L : balance))
+                .whenComplete((snapshot, error) -> player.server.execute(() -> {
+                    if (error != null) {
+                        failed(player, error, "Failed to explain a failed purchase on listing " + listing.id());
+                        return;
+                    }
+                    Component item = EcoNotices.item(listing.itemStack());
+                    ShopListing fresh = findListing(snapshot.listings(), listing.id());
+                    if (fresh == null) {
+                        reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_gone");
+                    } else if (fresh.priceBuy() == null || Math.max(1, fresh.perOp()) != perOp || !fresh.priceBuy().equals(listing.priceBuy())) {
+                        reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_changed", item);
+                    } else if (!menu.isAdminShop() && fresh.stock() != null && fresh.stock() < items) {
+                        reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.out_of_stock",
+                                item, EcoNotices.count(fresh.stock()));
+                    } else if (snapshot.balance() < price) {
+                        reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.insufficient",
+                                EcoNotices.money(price), EcoNotices.money(snapshot.balance()));
+                    } else {
+                        playFail(player);
+                        EcoNotices.failed(player);
+                    }
+                    syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                }));
+    }
+
+    /**
+     * Explains a {@code sellItem} that returned false, after the items were already given back.
+     * Mirrors the checks in {@code AbstractJdbcEconomyDatabase.sellItem}; the owner's balance is
+     * never read or revealed, so a player shop that fails every other check "can't pay".
+     */
+    private static void explainSellFailure(ServerPlayer player, ShopBrowseScreenHandler menu, ShopListing listing, int perOp, long items, long dropped) {
+        EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) -> player.server.execute(() -> {
+            if (error != null) {
+                failed(player, error, "Failed to explain a failed sale on listing " + listing.id());
+                EcoNotices.droppedItems(player, dropped);
+                return;
+            }
+            Component item = EcoNotices.item(listing.itemStack());
+            ShopListing fresh = findListing(listings, listing.id());
+            if (fresh == null) {
+                reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_gone");
+            } else if (fresh.priceSell() == null || Math.max(1, fresh.perOp()) != perOp || !fresh.priceSell().equals(listing.priceSell())) {
+                reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_changed", item);
+            } else if (menu.isAdminShop()
+                    ? fresh.buyCap() == null || fresh.buyCap() < items
+                    : fresh.stock() != null && fresh.buyCap() != null && fresh.stock() + items > fresh.buyCap()) {
+                reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.shop_full", item);
+            } else if (!menu.isAdminShop()) {
+                reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.shop_no_funds");
+            } else {
+                playFail(player);
+                EcoNotices.failed(player);
+            }
+            EcoNotices.droppedItems(player, dropped);
+            syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+        }));
+    }
+
+    /** Owner-only actions: a closed menu and a non-owner get different explanations. */
+    private static boolean canManage(ServerPlayer player, ShopBrowseScreenHandler menu) {
+        if (menu == null) {
+            reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.shop_closed");
+            return false;
+        }
+        if (!menu.isOwnerOrOperator()) {
+            reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.not_owner");
+            return false;
+        }
+        return true;
+    }
+
+    private static ShopListing findListing(List<ShopListing> listings, UUID listingId) {
+        return listings.stream().filter(l -> l.id().equals(listingId)).findFirst().orElse(null);
+    }
+
+    /** Fail sound plus a keyed toast. */
+    private static void reject(ServerPlayer player, Severity severity, String key, Object... bodyArgs) {
+        playFail(player);
+        EcoNotices.toast(player, severity, key, bodyArgs);
+    }
+
+    /** The client acted on a stale listing: explain, then resync so the screen shows the current terms. */
+    private static void staleListing(ServerPlayer player, ShopBrowseScreenHandler menu, String key, Object... bodyArgs) {
+        reject(player, Severity.WARNING, key, bodyArgs);
+        syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+    }
+
+    /** An unexpected error: log it with the cause, then show the generic failure toast. */
+    private static void failed(ServerPlayer player, Throwable error, String message) {
+        EconomyLdMod.LOGGER.warn(message, error);
+        playFail(player);
+        EcoNotices.failed(player);
+    }
+
     private static Long normalizePrice(Long raw) {
+        if (raw == null || raw <= 0) {
+            return null;
+        }
+        return Math.min(raw, MAX_PRICE);
+    }
+
+    private static int normalizePerOp(int raw) {
+        return Math.max(1, Math.min(3456, raw));
+    }
+
+    private static Long normalizeCap(Long raw) {
         if (raw == null || raw <= 0) {
             return null;
         }
         return raw;
     }
 
+    private static void playSuccess(ServerPlayer player) {
+        player.playNotifySound(SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.4f);
+    }
+
+    private static void playFail(ServerPlayer player) {
+        player.playNotifySound(SoundEvents.VILLAGER_NO, SoundSource.PLAYERS, 0.6f, 1.0f);
+    }
+
     private static ShopBrowseScreenHandler activeMenu(ServerPlayer player) {
         return player.containerMenu instanceof ShopBrowseScreenHandler handler ? handler : null;
     }
 
-    private static int countMatchingItems(ServerPlayer player, ItemStack template) {
-        ItemStack normalizedTemplate;
-        try {
-            String encoded = ItemStackSerializationUtil.toBase64(template, player.registryAccess());
-            normalizedTemplate = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-        } catch (Exception e) {
-            EconomyLdMod.LOGGER.warn("Failed to normalize template for counting, falling back to original", e);
-            normalizedTemplate = template;
-        }
-
-        int available = 0;
-        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-            ItemStack stack = player.getInventory().getItem(i);
-            if (stack.isEmpty()) {
-                continue;
-            }
-            ItemStack normalizedStack;
-            try {
-                String encoded = ItemStackSerializationUtil.toBase64(stack.copyWithCount(1), player.registryAccess());
-                normalizedStack = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-            } catch (Exception e) {
-                continue;
-            }
-            if (!ItemStack.isSameItemSameComponents(normalizedStack, normalizedTemplate)) {
-                continue;
-            }
-            available += stack.getCount();
-        }
-        return available;
-    }
-
-    private static int removeMatchingItems(ServerPlayer player, ItemStack template, int wanted) {
-        ItemStack normalizedTemplate;
-        try {
-            String encoded = ItemStackSerializationUtil.toBase64(template, player.registryAccess());
-            normalizedTemplate = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-        } catch (Exception e) {
-            EconomyLdMod.LOGGER.warn("Failed to normalize template for matching, falling back to original", e);
-            normalizedTemplate = template;
-        }
-
-        int removed = 0;
-        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-            ItemStack stack = player.getInventory().getItem(i);
-            if (stack.isEmpty()) {
-                continue;
-            }
-            ItemStack normalizedStack;
-            try {
-                String encoded = ItemStackSerializationUtil.toBase64(stack.copyWithCount(1), player.registryAccess());
-                normalizedStack = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-            } catch (Exception e) {
-                continue;
-            }
-            if (!ItemStack.isSameItemSameComponents(normalizedStack, normalizedTemplate)) {
-                continue;
-            }
-            int take = Math.min(wanted - removed, stack.getCount());
-            stack.shrink(take);
-            removed += take;
-            if (removed >= wanted) {
-                break;
-            }
-        }
-        return removed;
-    }
-
-    private static void giveOrDrop(ServerPlayer player, ItemStack template, long totalAmount) {
-        long remaining = totalAmount;
-        int maxStack = Math.max(1, template.getMaxStackSize());
-        while (remaining > 0) {
-            int toGiveCount = (int) Math.min(remaining, maxStack);
-            ItemStack toGive = template.copyWithCount(toGiveCount);
-            boolean added = player.getInventory().add(toGive);
-            if (!added && !toGive.isEmpty()) {
-                player.drop(toGive, false);
-            }
-            remaining -= toGiveCount;
-        }
-    }
 }

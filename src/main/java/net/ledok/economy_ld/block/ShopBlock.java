@@ -1,17 +1,19 @@
 package net.ledok.economy_ld.block;
 
 import com.mojang.serialization.MapCodec;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
 import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.network.ShopNetworking;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
+import net.ledok.economy_ld.util.PermissionHelper;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.BlockPlaceContext;
@@ -33,6 +35,33 @@ import java.util.UUID;
 
 public class ShopBlock extends BaseEntityBlock {
     public static final MapCodec<ShopBlock> CODEC = simpleCodec(ShopBlock::new);
+    /** Mail reason for stock handed back when a shop block is removed. */
+    public static final String STOCK_REASON = "SHOP_REMOVED_STOCK";
+
+    /**
+     * Shop protection: only the owner — or staff with {@code economy_ld.admin.shop.break} — can break a
+     * player shop, and only staff can break an admin shop. Explosions and withers are kept out by the
+     * blocks' blast resistance and the {@code wither_immune} / {@code dragon_immune} tags.
+     */
+    public static void registerProtection() {
+        PlayerBlockBreakEvents.BEFORE.register((level, player, pos, state, blockEntity) -> {
+            if (!(state.getBlock() instanceof ShopBlock) || !(player instanceof ServerPlayer serverPlayer)
+                    || !(blockEntity instanceof ShopBlockEntity shopBe)) {
+                return true;
+            }
+            if (PermissionHelper.check(serverPlayer, "economy_ld.admin.shop.break", 2)) {
+                return true;
+            }
+            boolean admin = shopBe.isAdminShop() || state.getBlock() instanceof AdminShopBlock;
+            if (!admin && (shopBe.getOwnerUuid() == null || serverPlayer.getUUID().equals(shopBe.getOwnerUuid()))) {
+                return true;
+            }
+            serverPlayer.displayClientMessage(Component.translatable(admin
+                    ? "economy_ld.block.admin_shop.break_denied"
+                    : "economy_ld.block.shop.break_denied"), true);
+            return false;
+        });
+    }
 
     public ShopBlock(Properties properties) {
         super(properties);
@@ -130,62 +159,56 @@ public class ShopBlock extends BaseEntityBlock {
             return;
         }
 
-        if (!level.isClientSide()) {
-            BlockEntity be = level.getBlockEntity(pos);
-            if (be instanceof ShopBlockEntity shopBe && shopBe.getShopId() != null) {
-                UUID shopId = shopBe.getShopId();
-                UUID ownerUuid = shopBe.getOwnerUuid();
-                EconomyManager manager = EconomyManager.getInstance();
-                manager.getListings(shopId).whenComplete((listings, error) -> {
-                    if (level.getServer() == null) {
-                        manager.deleteShop(shopId).whenComplete((ignored, deleteError) -> {});
-                        return;
-                    }
-                    level.getServer().execute(() -> {
-                        if (error != null) {
-                            EconomyLdMod.LOGGER.warn("Failed to load listings while removing shop {}", shopId, error);
-                        }
-                        returnStockToOwner(level, pos, ownerUuid, error == null && listings != null ? listings : List.of());
-                        manager.deleteShop(shopId).whenComplete((ignored, deleteError) -> {
-                            if (deleteError != null) {
-                                EconomyLdMod.LOGGER.warn("Failed to delete shop {} after block removal", shopId, deleteError);
-                            }
-                        });
-                    });
-                });
-            }
+        if (!level.isClientSide() && level.getServer() != null
+                && level.getBlockEntity(pos) instanceof ShopBlockEntity shopBe && shopBe.getShopId() != null) {
+            UUID shopId = shopBe.getShopId();
+            UUID ownerUuid = shopBe.getOwnerUuid();
+            var server = level.getServer();
+            // One transaction reads and deletes the listings, so a sale racing the removal can't
+            // hand out stock that is also returned.
+            EconomyManager.getInstance().deleteShop(shopId).whenComplete((listings, error) -> {
+                if (error != null) {
+                    EconomyLdMod.LOGGER.error("Failed to delete shop {} after block removal; its listings stay in the database", shopId, error);
+                    return;
+                }
+                server.execute(() -> returnStockToOwner(server, ownerUuid, listings));
+            });
         }
 
         super.onRemove(state, level, pos, newState, movedByPiston);
     }
 
-    private void returnStockToOwner(Level level, BlockPos pos, UUID ownerUuid, List<ShopListing> listings) {
-        if (ownerUuid == null || level.getServer() == null) {
+    /**
+     * Gives a removed shop's stock back to its owner: into their inventory when they are online,
+     * and by mail for whatever does not fit or when they are offline. Nothing is dropped in the world,
+     * since whoever removed the shop is not necessarily its owner.
+     */
+    private static void returnStockToOwner(MinecraftServer server, UUID ownerUuid, List<ShopListing> listings) {
+        if (ownerUuid == null) {
             return;
         }
-        ServerPlayer owner = level.getServer().getPlayerList().getPlayer(ownerUuid);
+        ServerPlayer owner = server.getPlayerList().getPlayer(ownerUuid);
         for (ShopListing listing : listings) {
-            if (listing.stock() == null || listing.stock() <= 0) {
+            if (listing.stock() == null || listing.stock() <= 0 || listing.itemStack().isEmpty()) {
                 continue;
             }
-            String itemName = listing.itemStack().getHoverName().getString();
             long remaining = listing.stock();
-            if (owner == null) {
-                EconomyLdMod.LOGGER.warn(
-                        "Shop removed but owner {} is offline — {} × {} lost",
-                        ownerUuid, listing.stock(), itemName
-                );
-                continue;
-            }
-            int maxStack = Math.max(1, listing.itemStack().getMaxStackSize());
-            while (remaining > 0) {
-                int toGiveCount = (int) Math.min(remaining, maxStack);
-                ItemStack giveStack = listing.itemStack().copyWithCount(toGiveCount);
-                owner.getInventory().add(giveStack);
-                if (!giveStack.isEmpty()) {
-                    level.addFreshEntity(new ItemEntity(level, pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5, giveStack));
+            if (owner != null && owner.isAlive()) {
+                int maxStack = Math.max(1, listing.itemStack().getMaxStackSize());
+                while (remaining > 0) {
+                    int count = (int) Math.min(remaining, maxStack);
+                    ItemStack give = listing.itemStack().copyWithCount(count);
+                    owner.getInventory().add(give);
+                    remaining -= count - give.getCount();
+                    if (!give.isEmpty()) {
+                        break;
+                    }
                 }
-                remaining -= toGiveCount;
+            }
+            while (remaining > 0) {
+                int count = (int) Math.min(remaining, Integer.MAX_VALUE);
+                EconomyManager.getInstance().deliverItem(ownerUuid, listing.itemStack(), count, STOCK_REASON);
+                remaining -= count;
             }
         }
     }

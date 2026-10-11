@@ -18,4 +18,8 @@ public record AuctionRecord(
         long expiresAt,
         String status
 ) {
+    /** Whether the auction can still be bought out: it has a buyout price and no bid has reached it. */
+    public boolean buyoutAvailable() {
+        return buyoutPrice != null && (bidderUuid == null || currentBid < buyoutPrice);
+    }
 }

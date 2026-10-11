@@ -2,7 +2,6 @@ package net.ledok.economy_ld.command;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
-import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -10,7 +9,6 @@ import net.ledok.economy_ld.auction.AuctionRecord;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.network.AuctionNetworking;
 import net.ledok.economy_ld.network.packet.s2c.OpenAuctionScreenS2CPacket;
-import net.ledok.economy_ld.network.packet.s2c.OpenInboxScreenS2CPacket;
 import net.ledok.economy_ld.util.CurrencyFormatter;
 import net.ledok.economy_ld.util.PermissionHelper;
 import net.minecraft.commands.CommandSourceStack;
@@ -19,22 +17,11 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.util.Locale;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 public final class AuctionCommand {
-    private static final SuggestionProvider<CommandSourceStack> KNOWN_PLAYERS = (context, builder) -> {
-        context.getSource().getServer().getPlayerList().getPlayers()
-                .forEach(player -> builder.suggest(player.getName().getString()));
-        return EconomyManager.getInstance().getAllUsernames()
-                .handle((names, error) -> {
-                    if (error == null && names != null) {
-                        names.forEach(builder::suggest);
-                    }
-                    return builder.build();
-                });
-    };
+    private static final SuggestionProvider<CommandSourceStack> KNOWN_PLAYERS = CommandSuggestions.KNOWN_PLAYERS;
 
     private AuctionCommand() {
     }
@@ -42,17 +29,10 @@ public final class AuctionCommand {
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal("ah")
                 .executes(ctx -> openAuctionScreen(ctx.getSource()))
-                .then(Commands.literal("sell")
-                        .then(Commands.argument("price", LongArgumentType.longArg(1))
-                                .executes(ctx -> openAuctionSellFlow(ctx.getSource()))
-                                .then(Commands.argument("buyout", LongArgumentType.longArg(1))
-                                        .executes(ctx -> openAuctionSellFlow(ctx.getSource())))))
                 .then(Commands.literal("list")
                         .executes(ctx -> listOwnAuctions(ctx.getSource())))
                 .then(Commands.literal("bids")
                         .executes(ctx -> listOwnBids(ctx.getSource())))
-                .then(Commands.literal("inbox")
-                        .executes(ctx -> openInbox(ctx.getSource())))
                 .then(Commands.literal("cancel")
                         .then(Commands.argument("id", StringArgumentType.word())
                                 .executes(ctx -> cancelAuctionByPrefix(
@@ -91,6 +71,23 @@ public final class AuctionCommand {
                                         ))))));
     }
 
+    /**
+     * In "block" access mode the /ah screen is reserved for players with the
+     * economy_ld.auction.remote permission (VIP perk / admins); everyone else
+     * is pointed at the Auction Block. Inbox, list, bids and cancel stay
+     * command-accessible so expiring deliveries are never locked away.
+     */
+    private static boolean remoteAccessDenied(CommandSourceStack source, ServerPlayer player) {
+        if (!"block".equals(EconomyManager.getInstance().getAuctionConfig_accessMode())) {
+            return false;
+        }
+        if (PermissionHelper.check(player, "economy_ld.auction.remote", 2)) {
+            return false;
+        }
+        source.sendFailure(Component.translatable("economy_ld.command.ah.block_only"));
+        return true;
+    }
+
     private static int openAuctionScreen(CommandSourceStack source) {
         ServerPlayer player;
         try {
@@ -99,36 +96,12 @@ public final class AuctionCommand {
             source.sendFailure(Component.translatable("economy_ld.command.ah.players_only"));
             return 0;
         }
-
-        ServerPlayNetworking.send(player, new OpenAuctionScreenS2CPacket());
-        AuctionNetworking.syncAuctionsToPlayer(player);
-        return 1;
-    }
-
-    private static int openAuctionSellFlow(CommandSourceStack source) {
-        ServerPlayer player;
-        try {
-            player = source.getPlayerOrException();
-        } catch (Exception e) {
-            source.sendFailure(Component.translatable("economy_ld.command.ah.sell.players_only"));
-            return 0;
-        }
-        ServerPlayNetworking.send(player, new OpenAuctionScreenS2CPacket());
-        AuctionNetworking.syncAuctionsToPlayer(player);
-        return 1;
-    }
-
-    private static int openInbox(CommandSourceStack source) {
-        ServerPlayer player;
-        try {
-            player = source.getPlayerOrException();
-        } catch (Exception e) {
-            source.sendFailure(Component.translatable("economy_ld.command.ah.inbox.players_only"));
+        if (remoteAccessDenied(source, player)) {
             return 0;
         }
 
-        AuctionNetworking.syncInboxToPlayer(player);
-        ServerPlayNetworking.send(player, new OpenInboxScreenS2CPacket());
+        ServerPlayNetworking.send(player, new OpenAuctionScreenS2CPacket());
+        AuctionNetworking.syncAuctionsToPlayer(player);
         return 1;
     }
 
@@ -249,20 +222,19 @@ public final class AuctionCommand {
                             result.auction().id().toString().substring(0, 8)
                     ), true);
                     AuctionNetworking.syncAuctionsToAll(source.getServer());
-                    AuctionNetworking.syncInboxToPlayer(player);
                 }));
         return 1;
     }
 
     private static int bonusAdd(CommandSourceStack source, String playerName, int amount) {
-        resolveKnownPlayer(source, playerName)
+        KnownPlayers.resolve(source, playerName)
                 .thenCompose(target -> EconomyManager.getInstance().adjustAuctionBonusLimit(target.uuid(), Math.max(1, amount))
                         .thenCompose(newBonus -> EconomyManager.getInstance()
-                                .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().getAuctionConfig_defaultMaxListings())
+                                .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, newBonus, effective))))
                 .whenComplete((result, error) -> source.getServer().execute(() -> {
                     if (error != null || result == null) {
-                        source.sendFailure(Component.translatable("economy_ld.command.ah.bonus.add.error", errorMessage(error)));
+                        KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.add.error");
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable(
@@ -276,14 +248,14 @@ public final class AuctionCommand {
     }
 
     private static int bonusRemove(CommandSourceStack source, String playerName, int amount) {
-        resolveKnownPlayer(source, playerName)
+        KnownPlayers.resolve(source, playerName)
                 .thenCompose(target -> EconomyManager.getInstance().adjustAuctionBonusLimit(target.uuid(), -Math.max(1, amount))
                         .thenCompose(newBonus -> EconomyManager.getInstance()
-                                .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().getAuctionConfig_defaultMaxListings())
+                                .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, newBonus, effective))))
                 .whenComplete((result, error) -> source.getServer().execute(() -> {
                     if (error != null || result == null) {
-                        source.sendFailure(Component.translatable("economy_ld.command.ah.bonus.remove.error", errorMessage(error)));
+                        KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.remove.error");
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable(
@@ -297,14 +269,14 @@ public final class AuctionCommand {
     }
 
     private static int bonusSet(CommandSourceStack source, String playerName, int amount) {
-        resolveKnownPlayer(source, playerName)
+        KnownPlayers.resolve(source, playerName)
                 .thenCompose(target -> EconomyManager.getInstance().setAuctionBonusLimit(target.uuid(), amount)
                         .thenCompose(v -> EconomyManager.getInstance().getEffectiveListingLimit(
-                                target.uuid(), EconomyManager.getInstance().getAuctionConfig_defaultMaxListings())
+                                target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, Math.max(0, amount), effective))))
                 .whenComplete((result, error) -> source.getServer().execute(() -> {
                     if (error != null || result == null) {
-                        source.sendFailure(Component.translatable("economy_ld.command.ah.bonus.set.error", errorMessage(error)));
+                        KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.set.error");
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable(
@@ -318,9 +290,9 @@ public final class AuctionCommand {
     }
 
     private static int bonusGet(CommandSourceStack source, String playerName) {
-        resolveKnownPlayer(source, playerName)
+        KnownPlayers.resolve(source, playerName)
                 .thenCompose(target -> {
-                    int defaultLimit = EconomyManager.getInstance().getAuctionConfig_defaultMaxListings();
+                    int defaultLimit = EconomyManager.getInstance().baseListingLimit(target.uuid());
                     return EconomyManager.getInstance().getAuctionBonusLimit(target.uuid())
                             .thenCombine(
                                     EconomyManager.getInstance().getEffectiveListingLimit(target.uuid(), defaultLimit),
@@ -329,7 +301,7 @@ public final class AuctionCommand {
                 })
                 .whenComplete((result, error) -> source.getServer().execute(() -> {
                     if (error != null || result == null) {
-                        source.sendFailure(Component.translatable("economy_ld.command.ah.bonus.get.error", errorMessage(error)));
+                        KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.get.error");
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable(
@@ -337,27 +309,10 @@ public final class AuctionCommand {
                             result.player().username(),
                             result.bonus(),
                             result.effectiveLimit(),
-                            EconomyManager.getInstance().getAuctionConfig_defaultMaxListings()
+                            EconomyManager.getInstance().baseListingLimit(result.player().uuid())
                     ), false);
                 }));
         return 1;
-    }
-
-    private static CompletableFuture<ResolvedPlayer> resolveKnownPlayer(CommandSourceStack source, String username) {
-        ServerPlayer onlineMatch = source.getServer().getPlayerList().getPlayers().stream()
-                .filter(player -> player.getName().getString().equalsIgnoreCase(username))
-                .findFirst()
-                .orElse(null);
-        if (onlineMatch != null) {
-            return CompletableFuture.completedFuture(new ResolvedPlayer(onlineMatch.getUUID(), onlineMatch.getName().getString()));
-        }
-        return EconomyManager.getInstance().getUuidByUsername(username).thenCompose(uuidOpt -> {
-            if (uuidOpt.isEmpty()) {
-                return CompletableFuture.failedFuture(new IllegalArgumentException("UNKNOWN_PLAYER:" + username));
-            }
-            return EconomyManager.getInstance().getUsernameByUuid(uuidOpt.get())
-                    .thenApply(nameOpt -> new ResolvedPlayer(uuidOpt.get(), nameOpt.orElse(username)));
-        });
     }
 
     private static String formatDuration(long seconds) {
@@ -376,12 +331,9 @@ public final class AuctionCommand {
         return error == null ? "unknown error" : error.getMessage();
     }
 
-    private record ResolvedPlayer(UUID uuid, String username) {
-    }
-
     private record CancelCommandResult(AuctionRecord auction, boolean success, boolean forbidden) {
     }
 
-    private record BonusResult(ResolvedPlayer player, int bonus, int effectiveLimit) {
+    private record BonusResult(KnownPlayers.Resolved player, int bonus, int effectiveLimit) {
     }
 }

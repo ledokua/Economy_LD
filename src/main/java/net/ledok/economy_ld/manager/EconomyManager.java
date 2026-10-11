@@ -3,7 +3,6 @@ package net.ledok.economy_ld.manager;
 import net.ledok.economy_ld.config.ConfigLoader;
 import net.ledok.economy_ld.config.EconomyConfig;
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.auction.PendingDelivery;
 import net.ledok.economy_ld.db.DatabaseFactory;
 import net.ledok.economy_ld.db.EconomyDatabase;
 import net.ledok.economy_ld.shop.ShopListing;
@@ -24,29 +23,30 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public final class EconomyManager {
     private static EconomyManager instance;
 
     private final Logger logger;
-    private final ExecutorService dbExecutor;
     private final Set<UUID> adminModeActive = Collections.newSetFromMap(new ConcurrentHashMap<>());
-    private EconomyConfig config;
-    private EconomyDatabase database;
+    private volatile EconomyConfig config;
+    private ExecutorService dbExecutor;
+    private volatile EconomyDatabase database;
 
     private EconomyManager(Logger logger) {
         this.logger = logger;
-        this.dbExecutor = Executors.newSingleThreadExecutor(r -> {
-            Thread thread = new Thread(r, "economy-ld-db");
-            thread.setDaemon(true);
-            return thread;
-        });
+        this.config = ConfigLoader.load(logger);
     }
 
+    /**
+     * Creates the manager and loads the config. The database is not opened here: {@link #start()} opens it
+     * when a server starts and {@link #shutdown()} closes it when that server stops, so single player can
+     * load world after world, and a client that only joins remote servers never creates a database.
+     */
     public static synchronized EconomyManager initialize(Logger logger) {
         if (instance == null) {
             instance = new EconomyManager(logger);
-            instance.bootstrap();
         }
         return instance;
     }
@@ -58,11 +58,27 @@ public final class EconomyManager {
         return instance;
     }
 
-    private void bootstrap() {
+    /** Opens the database for the server that is starting. Does nothing while one is already open. */
+    public synchronized void start() {
+        if (database != null) {
+            return;
+        }
         this.config = ConfigLoader.load(logger);
-        this.database = DatabaseFactory.create(config, dbExecutor);
-        database.initialize().join();
-        logger.info("Economy database initialized with storage type '{}'", config.storageType);
+        this.dbExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "economy-ld-db");
+            thread.setDaemon(true);
+            return thread;
+        });
+        EconomyDatabase opened = DatabaseFactory.create(config, dbExecutor);
+        opened.initialize().join();
+        net.ledok.economy_ld.db.MailSql.setSystemExpiryDays(config.mail.systemExpiryDays);
+        this.database = opened;
+        logger.info("Economy database opened ({})", config.sqlite.file);
+    }
+
+    /** Whether a server is running and the database is open. */
+    public boolean isRunning() {
+        return database != null;
     }
 
     public EconomyConfig getConfig() {
@@ -126,13 +142,33 @@ public final class EconomyManager {
         return this.config.auction.defaultMaxListingsPerPlayer;
     }
 
+    /** LuckPerms meta that replaces {@code defaultMaxListingsPerPlayer} for a player or group. */
+    public static final String META_MAX_LISTINGS = "economy_ld.auction_max_listings";
+
+    /**
+     * A player's listing limit before {@code /ah bonus_listing_limit} grants: the LuckPerms meta
+     * {@link #META_MAX_LISTINGS} (like OPAC's claim limits), else the config's default. The meta is
+     * only readable while LuckPerms has the player loaded, so offline players get the default.
+     */
+    public int baseListingLimit(UUID playerUuid) {
+        Integer meta = net.ledok.economy_ld.util.PermissionHelper.metaInt(playerUuid, META_MAX_LISTINGS);
+        return meta != null ? Math.max(1, meta) : getAuctionConfig_defaultMaxListings();
+    }
+
     public boolean getAuctionConfig_buyoutEnabled() {
         return this.config.auction.buyoutEnabled;
+    }
+
+    public String getAuctionConfig_accessMode() {
+        return this.config.auction.accessMode;
     }
 
     public CompletableFuture<Void> give(UUID uuid, String username, long amount) {
         if (amount <= 0) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        if (amount > EconomyDatabase.MAX_BALANCE) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be at most " + EconomyDatabase.MAX_BALANCE));
         }
         return requireDatabase().addBalance(uuid, username, amount);
     }
@@ -141,17 +177,27 @@ public final class EconomyManager {
         if (amount <= 0) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
         }
-        return requireDatabase().getBalance(uuid, username).thenCompose(balance -> {
-            if (balance < amount) {
-                return CompletableFuture.completedFuture(false);
-            }
-            return requireDatabase().addBalance(uuid, username, -amount).thenApply(v -> true);
-        });
+        return requireDatabase().takeBalance(uuid, username, amount);
+    }
+
+    public CompletableFuture<List<EconomyDatabase.TopBalance>> getTopBalances(int limit) {
+        return requireDatabase().getTopBalances(limit);
+    }
+
+    public CompletableFuture<List<EconomyDatabase.TransactionEntry>> getTransactionHistory(UUID uuid, int limit) {
+        return requireDatabase().getTransactionHistory(uuid, limit);
+    }
+
+    public CompletableFuture<Void> logTransaction(String type, UUID fromUuid, UUID toUuid, long amount, String note) {
+        return requireDatabase().logTransaction(type, fromUuid, toUuid, amount, note);
     }
 
     public CompletableFuture<Void> set(UUID uuid, String username, long balance) {
         if (balance < 0) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Balance cannot be negative"));
+        }
+        if (balance > EconomyDatabase.MAX_BALANCE) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Balance must be at most " + EconomyDatabase.MAX_BALANCE));
         }
         return requireDatabase().setBalance(uuid, username, balance);
     }
@@ -180,7 +226,7 @@ public final class EconomyManager {
         return requireDatabase().getShop(shopId);
     }
 
-    public CompletableFuture<Void> deleteShop(UUID shopId) {
+    public CompletableFuture<List<ShopListing>> deleteShop(UUID shopId) {
         return requireDatabase().deleteShop(shopId);
     }
 
@@ -190,6 +236,10 @@ public final class EconomyManager {
 
     public CompletableFuture<List<ShopListing>> getListings(UUID shopId) {
         return requireDatabase().getListings(shopId);
+    }
+
+    public CompletableFuture<Optional<ShopListing>> removeListingReturningStock(UUID shopId, UUID listingId) {
+        return requireDatabase().removeListingReturningStock(shopId, listingId);
     }
 
     public CompletableFuture<Void> removeListing(UUID listingId) {
@@ -207,18 +257,18 @@ public final class EconomyManager {
         return requireDatabase().restockListing(listingId, quantity);
     }
 
-    public CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int quantity) {
-        if (quantity <= 0) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("Quantity must be greater than 0"));
+    public CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int ops, int expectedPerOp, long expectedPriceBuy) {
+        if (ops <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Operation count must be greater than 0"));
         }
-        return requireDatabase().buyItem(listingId, buyerUuid, buyerUsername, quantity);
+        return requireDatabase().buyItem(listingId, buyerUuid, buyerUsername, ops, expectedPerOp, expectedPriceBuy);
     }
 
-    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int quantity) {
-        if (quantity <= 0) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("Quantity must be greater than 0"));
+    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell) {
+        if (ops <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Operation count must be greater than 0"));
         }
-        return requireDatabase().sellItem(listingId, sellerUuid, sellerUsername, quantity);
+        return requireDatabase().sellItem(listingId, sellerUuid, sellerUsername, ops, expectedPerOp, expectedPriceSell);
     }
 
     public CompletableFuture<Boolean> placeAuction(
@@ -248,7 +298,8 @@ public final class EconomyManager {
     }
 
     public CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount) {
-        return requireDatabase().placeBid(auctionId, bidderUuid, bidderName, bidAmount);
+        return requireDatabase().placeBid(auctionId, bidderUuid, bidderName, bidAmount,
+                config.auction.antiSnipeWindowSeconds, config.auction.antiSnipeExtensionSeconds);
     }
 
     public CompletableFuture<Boolean> buyout(UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent) {
@@ -275,32 +326,24 @@ public final class EconomyManager {
         return requireDatabase().processExpiredAuctions(serverTaxPercent, registryAccess);
     }
 
-    public CompletableFuture<List<PendingDelivery>> getPendingDeliveries(UUID playerUuid) {
-        return requireDatabase().getPendingDeliveries(playerUuid);
-    }
-
-    public CompletableFuture<Boolean> deliveryBelongsToPlayer(long deliveryId, UUID playerUuid) {
-        return requireDatabase().deliveryBelongsToPlayer(deliveryId, playerUuid);
-    }
-
-    public CompletableFuture<Optional<PendingDelivery>> claimSingleDelivery(long deliveryId) {
-        return requireDatabase().claimSingleDelivery(deliveryId);
-    }
-
-    public CompletableFuture<List<PendingDelivery>> claimAllDeliveries(UUID playerUuid) {
-        return requireDatabase().claimAllDeliveries(playerUuid);
-    }
-
-    public CompletableFuture<Void> cleanExpiredDeliveries() {
-        return requireDatabase().cleanExpiredDeliveries();
-    }
-
+    /**
+     * Mails coins to a player (other mods' rewards, offline payments). Deliveries a player gets in the
+     * same tick for the same topic — a dungeon's coins and its loot — arrive as one mail.
+     */
     public CompletableFuture<Void> deliverCurrency(UUID playerUuid, long amount, String reason) {
-        return requireDatabase().enqueueCurrencyDelivery(playerUuid, amount, reason);
+        net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, null, 0, Math.min(amount, EconomyDatabase.MAX_BALANCE));
+        return CompletableFuture.completedFuture(null);
     }
 
+    /** Mails items to a player; see {@link #deliverCurrency} for how one moment's deliveries are grouped. */
     public CompletableFuture<Void> deliverItem(UUID playerUuid, ItemStack stack, int quantity, String reason) {
-        return requireDatabase().enqueueItemDelivery(playerUuid, stack, quantity, reason);
+        net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, stack, quantity, 0L);
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /** The mail database, for {@link net.ledok.economy_ld.mail.EconomyMail}. */
+    public EconomyDatabase mailDatabase() {
+        return requireDatabase();
     }
 
     public CompletableFuture<Integer> getEffectiveListingLimit(UUID playerUuid, int defaultLimit) {
@@ -322,19 +365,34 @@ public final class EconomyManager {
     public CompletableFuture<Void> reloadConfig() {
         return CompletableFuture.runAsync(() -> {
             this.config = ConfigLoader.load(logger);
+            net.ledok.economy_ld.db.MailSql.setSystemExpiryDays(config.mail.systemExpiryDays);
             logger.info("Economy config reloaded");
         });
     }
 
+    /** Closes the database when the server stops; {@link #start()} reopens it for the next one. */
     public synchronized void shutdown() {
-        if (database != null) {
+        EconomyDatabase closing = database;
+        database = null;
+        // Let queued writes finish, so the next world's database thread never overlaps this one's.
+        if (dbExecutor != null) {
+            dbExecutor.shutdown();
             try {
-                database.shutdown().join();
+                if (!dbExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+                    logger.warn("Economy database thread did not finish within 10 seconds");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            dbExecutor = null;
+        }
+        if (closing != null) {
+            try {
+                closing.shutdown().join();
             } catch (Exception e) {
                 logger.error("Failed to shutdown economy database cleanly", e);
             }
-            database = null;
         }
-        dbExecutor.shutdown();
+        adminModeActive.clear();
     }
 }

@@ -1,7 +1,6 @@
 package net.ledok.economy_ld.db;
 
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.auction.PendingDelivery;
 import net.ledok.economy_ld.shop.ShopRecord;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.minecraft.core.RegistryAccess;
@@ -16,6 +15,13 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 public interface EconomyDatabase {
+    /**
+     * The largest balance a wallet can hold (10^15). Every credit is clamped to it in SQL, and single
+     * amounts above it are refused, so {@code balance + amount} never overflows a 64-bit integer
+     * (SQLite would silently turn it into a floating-point value).
+     */
+    long MAX_BALANCE = 1_000_000_000_000_000L;
+
     CompletableFuture<Void> initialize();
 
     CompletableFuture<Void> shutdown();
@@ -33,6 +39,21 @@ public interface EconomyDatabase {
     CompletableFuture<Void> setBalance(UUID uuid, String username, long balance);
 
     CompletableFuture<Void> addBalance(UUID uuid, String username, long delta);
+
+    /** Atomically takes {@code amount} if the balance covers it; returns false otherwise. */
+    CompletableFuture<Boolean> takeBalance(UUID uuid, String username, long amount);
+
+    CompletableFuture<List<TopBalance>> getTopBalances(int limit);
+
+    CompletableFuture<List<TransactionEntry>> getTransactionHistory(UUID uuid, int limit);
+
+    CompletableFuture<Void> logTransaction(String type, UUID fromUuid, UUID toUuid, long amount, String note);
+
+    record TopBalance(String username, long balance) {
+    }
+
+    record TransactionEntry(String type, String fromName, String toName, long amount, String note, long timestamp) {
+    }
 
     CompletableFuture<Boolean> transfer(
             UUID fromUuid,
@@ -52,7 +73,8 @@ public interface EconomyDatabase {
 
     CompletableFuture<Optional<ShopRecord>> getShop(UUID shopId);
 
-    CompletableFuture<Void> deleteShop(UUID shopId);
+    /** Deletes a shop and its listings in one transaction; returns the listings as they were, stock included. */
+    CompletableFuture<List<ShopListing>> deleteShop(UUID shopId);
 
     CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap);
 
@@ -60,13 +82,25 @@ public interface EconomyDatabase {
 
     CompletableFuture<Void> removeListing(UUID listingId);
 
+    /**
+     * Deletes one listing of a shop and returns it as it was, stock included, in one transaction;
+     * empty when the shop has no such listing (already removed).
+     */
+    CompletableFuture<Optional<ShopListing>> removeListingReturningStock(UUID shopId, UUID listingId);
+
     CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap);
 
     CompletableFuture<Boolean> restockListing(UUID listingId, int quantity);
 
-    CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int quantity);
+    /**
+     * Buys {@code ops} operations of a listing (each operation moves {@code per_op} items and
+     * costs {@code price_buy}). Aborts if the listing's per_op or price no longer match what the
+     * buyer saw, so a concurrent owner edit can't silently change the deal.
+     */
+    CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int ops, int expectedPerOp, long expectedPriceBuy);
 
-    CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int quantity);
+    /** Sells {@code ops} operations into a listing; same expected-value guard as {@link #buyItem}. */
+    CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell);
 
     CompletableFuture<Boolean> placeAuction(
             UUID sellerUuid,
@@ -81,7 +115,13 @@ public interface EconomyDatabase {
             RegistryAccess registryAccess
     );
 
-    CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount);
+    /**
+     * Places a bid, escrowing the amount and refunding the previous bidder. If fewer than
+     * {@code antiSnipeWindowSeconds} remain, the auction is extended to {@code antiSnipeExtensionSeconds}
+     * from now so last-second bids can be answered.
+     */
+    CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount,
+                                        long antiSnipeWindowSeconds, long antiSnipeExtensionSeconds);
 
     CompletableFuture<Boolean> buyout(UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent);
 
@@ -95,19 +135,37 @@ public interface EconomyDatabase {
 
     CompletableFuture<List<UUID>> processExpiredAuctions(int serverTaxPercent, RegistryAccess registryAccess);
 
-    CompletableFuture<List<PendingDelivery>> getPendingDeliveries(UUID playerUuid);
+    // ---------------------------------------------------------------- mail (see MailSql)
 
-    CompletableFuture<Boolean> deliveryBelongsToPlayer(long deliveryId, UUID playerUuid);
+    /** Stores a mail for its recipients; the new id, or -1 when it reaches nobody. */
+    CompletableFuture<Long> sendMail(net.ledok.economy_ld.mail.MailDraft draft);
 
-    CompletableFuture<Optional<PendingDelivery>> claimSingleDelivery(long deliveryId);
+    /** A player's mail, newest first (expired, deleted and other players' mail left out). */
+    CompletableFuture<List<net.ledok.economy_ld.mail.Mail>> listMail(UUID player);
 
-    CompletableFuture<List<PendingDelivery>> claimAllDeliveries(UUID playerUuid);
+    CompletableFuture<Integer> countUnreadMail(UUID player);
 
-    CompletableFuture<Void> cleanExpiredDeliveries();
+    CompletableFuture<Void> markMailRead(UUID player, long mailId);
 
-    CompletableFuture<Void> enqueueCurrencyDelivery(UUID playerUuid, long amount, String reason);
+    /**
+     * Marks a mail's items and coins taken and credits the coins, in one transaction; empty when
+     * the mail is gone, already claimed, or carries nothing. The caller hands the items over.
+     */
+    CompletableFuture<Optional<net.ledok.economy_ld.mail.Mail>> claimMail(UUID player, long mailId);
 
-    CompletableFuture<Void> enqueueItemDelivery(UUID playerUuid, ItemStack stack, int quantity, String reason);
+    /** Hides a mail for the player; false while it still holds items or coins. */
+    CompletableFuture<Boolean> deleteMail(UUID player, long mailId);
+
+    /** Hides every read mail that holds nothing any more; how many. */
+    CompletableFuture<Integer> deleteReadMail(UUID player);
+
+    /** Removes a mail from everyone. */
+    CompletableFuture<Boolean> recallMail(long mailId);
+
+    /** Staff mail for the log, newest first: one sender's, or everyone's ({@code sender} null). */
+    CompletableFuture<List<net.ledok.economy_ld.mail.SentMail>> listSentMail(@org.jetbrains.annotations.Nullable UUID sender, int limit);
+
+    CompletableFuture<Void> cleanExpiredMail();
 
     CompletableFuture<Integer> getEffectiveListingLimit(UUID playerUuid, int defaultLimit);
 

@@ -1,7 +1,7 @@
 package net.ledok.economy_ld.client.screen;
 
-import net.ledok.economy_ld.network.packet.s2c.ShopActionResultS2CPacket;
 import net.ledok.economy_ld.shop.ShopListing;
+import net.minecraft.client.resources.language.I18n;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,10 +20,19 @@ public final class ShopClientState {
     private static final Map<UUID, Long> OPEN_BALANCE_BY_SHOP = new ConcurrentHashMap<>();
     private static final AtomicReference<UUID> LAST_SHOP_ID = new AtomicReference<>(new UUID(0L, 0L));
     private static final AtomicInteger SYNC_VERSION = new AtomicInteger(0);
-    private static final AtomicReference<ShopActionResultS2CPacket> LAST_ACTION_RESULT = new AtomicReference<>(null);
-    private static final AtomicInteger ACTION_VERSION = new AtomicInteger(0);
 
     private ShopClientState() {
+    }
+
+    // Must reset every field to its initial value; state is per-server and must not leak across sessions.
+    public static void clear() {
+        LISTINGS_BY_SHOP.clear();
+        OWNER_BY_SHOP.clear();
+        ADMIN_BY_SHOP.clear();
+        OWNER_LABEL_BY_SHOP.clear();
+        OPEN_BALANCE_BY_SHOP.clear();
+        LAST_SHOP_ID.set(new UUID(0L, 0L));
+        SYNC_VERSION.set(0);
     }
 
     public static void setListings(UUID shopId, boolean adminShop, boolean ownerOrOperator, String ownerLabel, long openerBalance, List<ShopListing> listings) {
@@ -38,19 +47,6 @@ public final class ShopClientState {
 
     public static int getSyncVersion() {
         return SYNC_VERSION.get();
-    }
-
-    public static void setLastActionResult(ShopActionResultS2CPacket result) {
-        LAST_ACTION_RESULT.set(result);
-        ACTION_VERSION.incrementAndGet();
-    }
-
-    public static ShopActionResultS2CPacket getLastActionResult() {
-        return LAST_ACTION_RESULT.get();
-    }
-
-    public static int getActionVersion() {
-        return ACTION_VERSION.get();
     }
 
     public static List<ShopListing> getListings(UUID shopId) {
@@ -77,7 +73,8 @@ public final class ShopClientState {
 
     public static String ownerLabel(UUID shopId) {
         UUID resolved = shopId.equals(new UUID(0L, 0L)) ? LAST_SHOP_ID.get() : shopId;
-        return OWNER_LABEL_BY_SHOP.getOrDefault(resolved, "Unknown");
+        String label = OWNER_LABEL_BY_SHOP.get(resolved);
+        return label != null && !label.isEmpty() ? label : I18n.get("economy_ld.screen.shop.owner.unknown");
     }
 
     public static long openerBalance(UUID shopId) {

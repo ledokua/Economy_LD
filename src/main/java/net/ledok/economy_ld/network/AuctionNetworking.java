@@ -3,40 +3,42 @@ package net.ledok.economy_ld.network;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.ledok.busylib.BusyReasons;
-import net.ledok.busylib.BusyState;
 import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.auction.PendingDelivery;
 import net.ledok.economy_ld.client.screen.AuctionClientState;
-import net.ledok.economy_ld.client.screen.InboxClientState;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.network.packet.c2s.BuyoutAuctionC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.CancelAuctionC2SPacket;
-import net.ledok.economy_ld.network.packet.c2s.ClaimAllInboxC2SPacket;
-import net.ledok.economy_ld.network.packet.c2s.ClaimInboxItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.PlaceAuctionC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.PlaceBidC2SPacket;
-import net.ledok.economy_ld.network.packet.s2c.AuctionActionResultS2CPacket;
 import net.ledok.economy_ld.network.packet.s2c.AuctionListSyncS2CPacket;
-import net.ledok.economy_ld.network.packet.s2c.InboxSyncS2CPacket;
+import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity;
 import net.ledok.economy_ld.network.packet.s2c.OpenAuctionScreenS2CPacket;
-import net.ledok.economy_ld.network.packet.s2c.OpenInboxScreenS2CPacket;
+import net.ledok.economy_ld.util.BusyCompat;
 import net.ledok.economy_ld.util.CurrencyFormatter;
-import net.ledok.economy_ld.util.ItemStackSerializationUtil;
+import net.ledok.economy_ld.util.InventoryOps;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.item.ItemStack;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
 public final class AuctionNetworking {
+    /** Upper bound on prices/bids so fee and tax math can never overflow a long. */
+    public static final long MAX_PRICE = 1_000_000_000_000L;
+    /** Longest auction a packet may ask for: the screen offers 48 hours; this leaves room without letting one run forever. */
+    private static final long MAX_DURATION_SECONDS = 7L * 24 * 3600;
+
     private AuctionNetworking() {
     }
 
@@ -45,13 +47,8 @@ public final class AuctionNetworking {
         PayloadTypeRegistry.playC2S().register(PlaceBidC2SPacket.TYPE, PlaceBidC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(BuyoutAuctionC2SPacket.TYPE, BuyoutAuctionC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(CancelAuctionC2SPacket.TYPE, CancelAuctionC2SPacket.CODEC);
-        PayloadTypeRegistry.playC2S().register(ClaimInboxItemC2SPacket.TYPE, ClaimInboxItemC2SPacket.CODEC);
-        PayloadTypeRegistry.playC2S().register(ClaimAllInboxC2SPacket.TYPE, ClaimAllInboxC2SPacket.CODEC);
         PayloadTypeRegistry.playS2C().register(AuctionListSyncS2CPacket.TYPE, AuctionListSyncS2CPacket.CODEC);
-        PayloadTypeRegistry.playS2C().register(AuctionActionResultS2CPacket.TYPE, AuctionActionResultS2CPacket.CODEC);
         PayloadTypeRegistry.playS2C().register(OpenAuctionScreenS2CPacket.TYPE, OpenAuctionScreenS2CPacket.CODEC);
-        PayloadTypeRegistry.playS2C().register(InboxSyncS2CPacket.TYPE, InboxSyncS2CPacket.CODEC);
-        PayloadTypeRegistry.playS2C().register(OpenInboxScreenS2CPacket.TYPE, OpenInboxScreenS2CPacket.CODEC);
     }
 
     public static void registerServerReceivers() {
@@ -67,11 +64,7 @@ public final class AuctionNetworking {
         ServerPlayNetworking.registerGlobalReceiver(CancelAuctionC2SPacket.TYPE, (payload, context) ->
                 context.server().execute(() -> handleCancel(payload, context.player())));
 
-        ServerPlayNetworking.registerGlobalReceiver(ClaimInboxItemC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handleClaimInboxItem(payload, context.player())));
 
-        ServerPlayNetworking.registerGlobalReceiver(ClaimAllInboxC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handleClaimAllInbox(context.player())));
     }
 
     public static void registerClientReceivers() {
@@ -80,14 +73,8 @@ public final class AuctionNetworking {
             AuctionClientState.setPlayerBalance(payload.playerBalance());
             AuctionClientState.setListingFeePercent(payload.listingFeePercent());
         });
-        ClientPlayNetworking.registerGlobalReceiver(AuctionActionResultS2CPacket.TYPE, (payload, context) ->
-                AuctionClientState.setLastResult(payload));
         ClientPlayNetworking.registerGlobalReceiver(OpenAuctionScreenS2CPacket.TYPE, (payload, context) ->
                 AuctionClientState.markOpenRequested());
-        ClientPlayNetworking.registerGlobalReceiver(InboxSyncS2CPacket.TYPE, (payload, context) ->
-                InboxClientState.setDeliveries(payload.deliveries()));
-        ClientPlayNetworking.registerGlobalReceiver(OpenInboxScreenS2CPacket.TYPE, (payload, context) ->
-                InboxClientState.markOpenRequested());
     }
 
     public static void syncAuctionsToPlayer(ServerPlayer player) {
@@ -120,56 +107,52 @@ public final class AuctionNetworking {
         });
     }
 
-    public static void syncInboxToPlayer(ServerPlayer player) {
-        EconomyManager.getInstance().getPendingDeliveries(player.getUUID())
-                .thenAccept(deliveries -> player.server.execute(() ->
-                        ServerPlayNetworking.send(player, new InboxSyncS2CPacket(deliveries))));
-    }
-
-    private static boolean isBlockedByBusyState(ServerPlayer player, String translationKey) {
-        for (String reason : BusyState.getReasons(player.getUUID())) {
-            if (BusyReasons.isCombatReason(reason)) {
-                player.sendSystemMessage(Component.translatable(translationKey));
-                return true;
-            }
+    private static boolean isBlockedByBusyState(ServerPlayer player, String toastKey) {
+        if (!BusyCompat.inCombatActivity(player.getUUID())) {
+            return false;
         }
-        return false;
+        playFail(player);
+        EcoNotices.toast(player, Severity.WARNING, toastKey);
+        return true;
     }
 
     private static void handlePlaceAuction(PlaceAuctionC2SPacket payload, ServerPlayer player) {
-        if (isBlockedByBusyState(player, "economy_ld.auction.blocked_busy")) {
+        if (isBlockedByBusyState(player, "economy_ld.screen.auction.toast.busy")) {
             return;
         }
         EconomyManager manager = EconomyManager.getInstance();
         ItemStack item = ItemStack.parseOptional(player.registryAccess(), payload.itemNbt());
         if (item.isEmpty()) {
-            sendActionResult(player, new AuctionActionResultS2CPacket(
-                    AuctionActionResultS2CPacket.ActionType.ALREADY_ENDED,
-                    "Unknown Item",
-                    0L
-            ));
+            playFail(player);
+            EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.toast.invalid_item");
             return;
         }
 
-        int quantity = Math.max(1, payload.quantity());
-        int available = countMatchingItems(player, item);
-        if (available < quantity) {
-            sendActionResult(player, new AuctionActionResultS2CPacket(
-                    AuctionActionResultS2CPacket.ActionType.NOT_ENOUGH_ITEMS,
-                    item.getHoverName().getString(),
-                    0L
-            ));
+        int quantity = Math.max(1, Math.min(2304, payload.quantity()));
+        Component itemName = EcoNotices.item(item);
+
+        // Take the items BEFORE creating the auction. Removal is synchronous on the
+        // main thread, so a second place packet for the same items fails its removal
+        // instead of listing the same items twice. On any later failure they are refunded.
+        int removed = InventoryOps.removeMatchingItems(player, item, quantity);
+        if (removed < quantity) {
+            long dropped = removed > 0 ? InventoryOps.giveOrDrop(player, item, removed) : 0L;
+            player.inventoryMenu.sendAllDataToRemote();
+            playFail(player);
+            EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.not_enough",
+                    EcoNotices.count(quantity), itemName);
+            EcoNotices.droppedItems(player, dropped);
             return;
         }
+        player.inventoryMenu.sendAllDataToRemote();
 
-        long startPrice = Math.max(1L, payload.startPrice());
-        long durationSeconds = Math.max(60L, payload.durationSeconds());
+        long startPrice = Math.min(MAX_PRICE, Math.max(1L, payload.startPrice()));
+        long durationSeconds = Math.max(60L, Math.min(MAX_DURATION_SECONDS, payload.durationSeconds()));
         long expiresAt = (System.currentTimeMillis() / 1000L) + durationSeconds;
         Long buyoutPrice = normalizeBuyout(payload.buyoutPrice(), startPrice, manager.getAuctionConfig_buyoutEnabled());
         long listingFee = (startPrice * manager.getAuctionConfig_listingFeePercent()) / 100L;
-        String itemName = item.getHoverName().getString();
 
-        manager.getEffectiveListingLimit(player.getUUID(), manager.getAuctionConfig_defaultMaxListings())
+        manager.getEffectiveListingLimit(player.getUUID(), manager.baseListingLimit(player.getUUID()))
                 .thenCompose(limit -> manager.placeAuction(
                         player.getUUID(),
                         player.getName().getString(),
@@ -189,42 +172,43 @@ public final class AuctionNetworking {
                             .thenApply(ownAuctions -> new PlaceAuctionResult(false, ownAuctions.size() >= limit, limit));
                 }))
                 .whenComplete((result, error) -> player.server.execute(() -> {
-                    if (error != null || result == null) {
-                        EconomyLdMod.LOGGER.warn("Failed to place auction for {}", player.getName().getString(), error);
-                        return;
-                    }
-                    if (!result.success()) {
-                        sendActionResult(player, new AuctionActionResultS2CPacket(
-                                result.limitReached()
-                                        ? AuctionActionResultS2CPacket.ActionType.LIMIT_REACHED
-                                        : AuctionActionResultS2CPacket.ActionType.INSUFFICIENT_FUNDS,
-                                itemName,
-                                result.limitReached() ? result.limit() : listingFee
-                        ));
+                    if (error != null || result == null || !result.success()) {
+                        // Listing didn't happen — give the items back.
+                        long dropped = InventoryOps.giveOrMail(player.server, player.getUUID(), item, quantity);
+                        playFail(player);
+                        if (error != null || result == null) {
+                            EconomyLdMod.LOGGER.warn("Failed to place auction for {}", player.getName().getString(), error);
+                            EcoNotices.toast(player, Severity.ERROR,
+                                    Component.translatable("economy_ld.screen.toast.failed.title"),
+                                    Component.translatable("economy_ld.screen.auction.toast.failed_refunded.body"));
+                        } else if (result.limitReached()) {
+                            EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.limit",
+                                    EcoNotices.count(result.limit()));
+                        } else {
+                            EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.insufficient",
+                                    EcoNotices.money(listingFee));
+                        }
+                        EcoNotices.droppedItems(player, dropped);
                         return;
                     }
 
-                    int removed = removeMatchingItems(player, item, quantity);
-                    if (removed < quantity) {
-                        if (removed > 0) {
-                            player.getInventory().add(item.copyWithCount(removed));
-                        }
-                        EconomyLdMod.LOGGER.warn("Player {} placed auction but inventory removal failed ({}/{})",
-                                player.getName().getString(), removed, quantity);
+                    playSuccess(player);
+                    if (listingFee > 0L) {
+                        EcoNotices.toast(player, Severity.SUCCESS, "economy_ld.screen.auction.toast.listed",
+                                EcoNotices.count(quantity), itemName, EcoNotices.money(listingFee));
+                    } else {
+                        EcoNotices.toast(player, Severity.SUCCESS,
+                                Component.translatable("economy_ld.screen.auction.toast.listed.title"),
+                                Component.translatable("economy_ld.screen.auction.toast.listed.body_free",
+                                        EcoNotices.count(quantity), itemName));
                     }
-                    player.inventoryMenu.sendAllDataToRemote();
-                    sendActionResult(player, new AuctionActionResultS2CPacket(
-                            AuctionActionResultS2CPacket.ActionType.LISTED,
-                            itemName,
-                            listingFee
-                    ));
                     syncAuctionsToAll(player.server);
                 }));
     }
 
     private static void handlePlaceBid(PlaceBidC2SPacket payload, ServerPlayer player) {
         EconomyManager manager = EconomyManager.getInstance();
-        long bidAmount = Math.max(1L, payload.bidAmount());
+        long bidAmount = Math.min(MAX_PRICE, Math.max(1L, payload.bidAmount()));
 
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenCompose(auctions -> {
@@ -239,37 +223,47 @@ public final class AuctionNetworking {
                 .whenComplete((result, error) -> player.server.execute(() -> {
                     if (error != null || result == null) {
                         EconomyLdMod.LOGGER.warn("Failed to place bid {}", payload.auctionId(), error);
+                        playFail(player);
+                        EcoNotices.failed(player);
                         return;
                     }
 
-                    String itemName = result.current() == null ? "Auction Item" : result.current().itemStack().getHoverName().getString();
                     if (!result.success()) {
-                        manager.getBalance(player.getUUID(), player.getName().getString())
-                                .whenComplete((balance, balanceError) -> player.server.execute(() -> {
-                                    long currentBalance = balanceError == null && balance != null ? balance : 0L;
-                                    AuctionActionResultS2CPacket.ActionType type = currentBalance < bidAmount
-                                            ? AuctionActionResultS2CPacket.ActionType.INSUFFICIENT_FUNDS
-                                            : AuctionActionResultS2CPacket.ActionType.ALREADY_ENDED;
-                                    sendActionResult(player, new AuctionActionResultS2CPacket(type, itemName, bidAmount));
-                                }));
+                        // Mirrors the order of the checks in placeBid.
+                        explainAuctionFailure(player, payload.auctionId(), (fresh, balance) -> {
+                            if (fresh == null || fresh.expiresAt() <= System.currentTimeMillis() / 1000L) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.ended");
+                            } else if (player.getUUID().equals(fresh.sellerUuid())) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.own_auction");
+                            } else if (player.getUUID().equals(fresh.bidderUuid())) {
+                                // A double-click: the first bid already won, so nobody "bid first".
+                                EcoNotices.toast(player, Severity.INFO, "economy_ld.screen.auction.toast.already_highest",
+                                        EcoNotices.money(fresh.currentBid()));
+                            } else if (bidAmount <= fresh.currentBid()) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.bid_too_low",
+                                        EcoNotices.money(fresh.currentBid()));
+                            } else if (balance < bidAmount) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.insufficient",
+                                        EcoNotices.money(bidAmount));
+                            } else {
+                                EcoNotices.failed(player);
+                            }
+                        });
                         return;
                     }
 
-                    sendActionResult(player, new AuctionActionResultS2CPacket(
-                            AuctionActionResultS2CPacket.ActionType.BID_PLACED,
-                            itemName,
-                            bidAmount
-                    ));
+                    Component itemName = itemName(result.current());
+                    playSuccess(player);
+                    EcoNotices.toast(player, Severity.INFO, "economy_ld.screen.auction.toast.bid_placed",
+                            EcoNotices.money(bidAmount), itemName);
 
                     if (result.current() != null && result.current().bidderUuid() != null
                             && !result.current().bidderUuid().equals(player.getUUID())) {
                         ServerPlayer outbid = player.server.getPlayerList().getPlayer(result.current().bidderUuid());
                         if (outbid != null) {
-                            sendActionResult(outbid, new AuctionActionResultS2CPacket(
-                                    AuctionActionResultS2CPacket.ActionType.OUTBID,
-                                    itemName,
-                                    bidAmount
-                            ));
+                            // The outbid player got their previous bid back, not the new one.
+                            EcoNotices.toastAndChat(outbid, Severity.WARNING, "economy_ld.screen.auction.toast.outbid",
+                                    itemName, EcoNotices.money(result.current().currentBid()));
                         }
                     }
 
@@ -279,72 +273,85 @@ public final class AuctionNetworking {
 
     private static void handleBuyout(BuyoutAuctionC2SPacket payload, ServerPlayer player) {
         EconomyManager manager = EconomyManager.getInstance();
+        int taxPercent = manager.getAuctionConfig_serverTaxPercent();
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenCompose(auctions -> {
                     AuctionRecord current = auctions.stream()
                             .filter(auction -> auction.id().equals(payload.auctionId()))
                             .findFirst()
                             .orElse(null);
+                    // The DB doesn't stop sellers from buying their own auction; the client already does.
+                    if (current != null && player.getUUID().equals(current.sellerUuid())) {
+                        return java.util.concurrent.CompletableFuture.completedFuture(new BuyoutResult(current, false, true));
+                    }
                     return manager.buyout(
                             payload.auctionId(),
                             player.getUUID(),
                             player.getName().getString(),
-                            manager.getAuctionConfig_serverTaxPercent()
-                    ).thenApply(success -> new BuyoutResult(current, Boolean.TRUE.equals(success)));
+                            taxPercent
+                    ).thenApply(success -> new BuyoutResult(current, Boolean.TRUE.equals(success), false));
                 })
                 .whenComplete((result, error) -> player.server.execute(() -> {
                     if (error != null || result == null) {
                         EconomyLdMod.LOGGER.warn("Failed to buyout auction {}", payload.auctionId(), error);
+                        playFail(player);
+                        EcoNotices.failed(player);
+                        return;
+                    }
+                    if (result.ownAuction()) {
+                        playFail(player);
+                        EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.own_auction");
                         return;
                     }
 
-                    String itemName = result.current() == null ? "Auction Item" : result.current().itemStack().getHoverName().getString();
-                    long buyoutPrice = result.current() == null || result.current().buyoutPrice() == null
-                            ? 0L
-                            : result.current().buyoutPrice();
                     if (!result.success()) {
-                        manager.getBalance(player.getUUID(), player.getName().getString())
-                                .whenComplete((balance, balanceError) -> player.server.execute(() -> {
-                                    long currentBalance = balanceError == null && balance != null ? balance : 0L;
-                                    AuctionActionResultS2CPacket.ActionType type = currentBalance < buyoutPrice
-                                            ? AuctionActionResultS2CPacket.ActionType.INSUFFICIENT_FUNDS
-                                            : AuctionActionResultS2CPacket.ActionType.ALREADY_ENDED;
-                                    sendActionResult(player, new AuctionActionResultS2CPacket(type, itemName, buyoutPrice));
-                                }));
+                        // Mirrors the order of the checks in buyout.
+                        explainAuctionFailure(player, payload.auctionId(), (fresh, balance) -> {
+                            if (fresh == null || !fresh.buyoutAvailable()
+                                    || fresh.expiresAt() <= System.currentTimeMillis() / 1000L) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.ended");
+                            } else if (balance < fresh.buyoutPrice()) {
+                                EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.insufficient",
+                                        EcoNotices.money(fresh.buyoutPrice()));
+                            } else {
+                                EcoNotices.failed(player);
+                            }
+                        });
                         return;
                     }
 
-                    sendActionResult(player, new AuctionActionResultS2CPacket(
-                            AuctionActionResultS2CPacket.ActionType.BUYOUT,
-                            itemName,
-                            buyoutPrice
-                    ));
-                    syncAuctionsToAll(player.server);
-                    notifyInboxUpdate(player);
+                    AuctionRecord current = result.current();
+                    Component itemName = itemName(current);
+                    int quantity = current == null ? 1 : current.quantity();
+                    long buyoutPrice = current == null || current.buyoutPrice() == null ? 0L : current.buyoutPrice();
 
-                    if (result.current() != null && result.current().sellerUuid() != null) {
-                        ServerPlayer sellerOnline = player.server.getPlayerList().getPlayer(result.current().sellerUuid());
+                    playSuccess(player);
+                    EcoNotices.toast(player, Severity.SUCCESS, "economy_ld.screen.auction.toast.bought",
+                            EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice));
+                    syncAuctionsToAll(player.server);
+
+                    if (current != null && current.sellerUuid() != null) {
+                        ServerPlayer sellerOnline = player.server.getPlayerList().getPlayer(current.sellerUuid());
                         if (sellerOnline != null && !sellerOnline.getUUID().equals(player.getUUID())) {
-                            notifyInboxUpdate(sellerOnline);
+                            // Same math as buyout; the payout goes straight to the wallet, not to mail.
+                            long tax = (buyoutPrice * Math.max(0, Math.min(100, taxPercent))) / 100L;
+                            long payout = Math.max(0L, buyoutPrice - tax);
+                            EcoNotices.toastAndChat(sellerOnline, Severity.SUCCESS, "economy_ld.screen.auction.toast.sold",
+                                    EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice), EcoNotices.money(payout));
                         }
                     }
 
-                    if (result.current() != null && result.current().bidderUuid() != null) {
-                        UUID prevBidder = result.current().bidderUuid();
+                    if (current != null && current.bidderUuid() != null) {
+                        UUID prevBidder = current.bidderUuid();
                         if (!prevBidder.equals(player.getUUID())) {
                             ServerPlayer prevBidderOnline = player.server.getPlayerList().getPlayer(prevBidder);
                             if (prevBidderOnline != null) {
-                                sendActionResult(prevBidderOnline, new AuctionActionResultS2CPacket(
-                                        AuctionActionResultS2CPacket.ActionType.OUTBID,
-                                        result.current().itemStack().getHoverName().getString(),
-                                        result.current().currentBid()
-                                ));
-                                prevBidderOnline.sendSystemMessage(Component.translatable(
-                                        "economy_ld.auction.outbid.buyout",
-                                        result.current().itemStack().getHoverName().getString(),
-                                        CurrencyFormatter.format(result.current().currentBid())
-                                ));
-                                syncInboxToPlayer(prevBidderOnline);
+                                EcoNotices.toastAndChat(prevBidderOnline, Severity.WARNING,
+                                        Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.title"),
+                                        Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.body",
+                                                itemName, EcoNotices.money(current.currentBid())),
+                                        Component.translatable("economy_ld.auction.outbid.buyout",
+                                                itemName, CurrencyFormatter.format(current.currentBid())));
                             }
                         }
                     }
@@ -373,181 +380,88 @@ public final class AuctionNetworking {
                 .whenComplete((result, error) -> player.server.execute(() -> {
                     if (error != null || result == null) {
                         EconomyLdMod.LOGGER.warn("Failed to cancel auction {}", payload.auctionId(), error);
+                        playFail(player);
+                        EcoNotices.failed(player);
                         return;
                     }
                     if (result.forbidden()) {
-                        sendActionResult(player, new AuctionActionResultS2CPacket(
-                                AuctionActionResultS2CPacket.ActionType.ALREADY_ENDED,
-                                "Auction Item",
-                                0L
-                        ));
+                        playFail(player);
+                        EcoNotices.toast(player, Severity.ERROR,
+                                Component.translatable("economy_ld.screen.auction.toast.cannot_cancel.title"),
+                                Component.translatable("economy_ld.screen.auction.toast.cancel_forbidden.body"));
                         return;
                     }
                     if (!result.success()) {
-                        sendActionResult(player, new AuctionActionResultS2CPacket(
-                                AuctionActionResultS2CPacket.ActionType.ALREADY_ENDED,
-                                result.current() == null ? "Auction Item" : result.current().itemStack().getHoverName().getString(),
-                                0L
-                        ));
+                        // One text covers both DB causes (already has bids, no longer active).
+                        playFail(player);
+                        EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.cannot_cancel");
                         return;
                     }
 
-                    sendActionResult(player, new AuctionActionResultS2CPacket(
-                            AuctionActionResultS2CPacket.ActionType.CANCELLED,
-                            result.current().itemStack().getHoverName().getString(),
-                            0L
-                    ));
+                    Component itemName = itemName(result.current());
+                    UUID sellerUuid = result.current().sellerUuid();
+                    playSuccess(player);
                     syncAuctionsToAll(player.server);
-                    syncInboxToPlayer(player);
-                }));
-    }
-
-    private static void handleClaimInboxItem(ClaimInboxItemC2SPacket payload, ServerPlayer player) {
-        if (isBlockedByBusyState(player, "economy_ld.inbox.blocked_busy")) {
-            return;
-        }
-        EconomyManager manager = EconomyManager.getInstance();
-        manager.deliveryBelongsToPlayer(payload.deliveryId(), player.getUUID())
-                .thenCompose(belongs -> {
-                    if (!belongs) {
-                        return java.util.concurrent.CompletableFuture.completedFuture(Optional.<PendingDelivery>empty());
-                    }
-                    return manager.claimSingleDelivery(payload.deliveryId());
-                })
-                .whenComplete((deliveryOpt, error) -> player.server.execute(() -> {
-                    if (error != null) {
-                        EconomyLdMod.LOGGER.warn("Failed to claim inbox item {} for {}", payload.deliveryId(),
-                                player.getName().getString(), error);
-                        syncInboxToPlayer(player);
+                    if (player.getUUID().equals(sellerUuid)) {
+                        EcoNotices.toast(player, Severity.NEUTRAL, "economy_ld.screen.auction.toast.cancelled", itemName);
                         return;
                     }
-                    deliveryOpt.ifPresent(delivery -> deliverPending(player, List.of(delivery), manager));
-                    syncInboxToPlayer(player);
+
+                    // An admin cancelled someone else's auction: the item was mailed to the seller.
+                    EcoNotices.toast(player, Severity.NEUTRAL,
+                            Component.translatable("economy_ld.screen.auction.toast.cancelled.title"),
+                            Component.translatable("economy_ld.screen.auction.toast.cancelled.body_other", itemName));
+                    ServerPlayer sellerOnline = player.server.getPlayerList().getPlayer(sellerUuid);
+                    if (sellerOnline != null) {
+                        Component body = Component.translatable("economy_ld.screen.auction.toast.cancelled_by_admin.body", itemName);
+                        EcoNotices.toastAndChat(sellerOnline, Severity.WARNING,
+                                Component.translatable("economy_ld.screen.auction.toast.cancelled.title"), body, body);
+                    }
                 }));
     }
 
-    private static void handleClaimAllInbox(ServerPlayer player) {
-        if (isBlockedByBusyState(player, "economy_ld.inbox.blocked_busy")) {
-            return;
-        }
+    /**
+     * Re-reads the auction and the player's balance after a DB {@code false} and hands them to
+     * {@code classify} on the server thread (the auction is null when it is no longer active).
+     * Plays the fail sound first; a failed re-read falls back to the generic failure toast.
+     */
+    private static void explainAuctionFailure(ServerPlayer player, UUID auctionId,
+                                              BiConsumer<AuctionRecord, Long> classify) {
         EconomyManager manager = EconomyManager.getInstance();
-        manager.claimAllDeliveries(player.getUUID())
-                .whenComplete((deliveries, error) -> player.server.execute(() -> {
-                    if (error != null) {
-                        EconomyLdMod.LOGGER.warn("Failed to claim all inbox items for {}", player.getName().getString(), error);
-                        syncInboxToPlayer(player);
+        manager.getActiveAuctions(player.server.registryAccess())
+                .thenCombine(manager.getBalance(player.getUUID(), player.getName().getString()),
+                        (auctions, balance) -> new FailureContext(auctions.stream()
+                                .filter(auction -> auction.id().equals(auctionId))
+                                .findFirst()
+                                .orElse(null), balance == null ? 0L : balance))
+                .whenComplete((context, error) -> player.server.execute(() -> {
+                    playFail(player);
+                    if (error != null || context == null) {
+                        EconomyLdMod.LOGGER.warn("Failed to look up why auction action on {} failed", auctionId, error);
+                        EcoNotices.failed(player);
                         return;
                     }
-                    deliverPending(player, deliveries, manager);
-                    syncInboxToPlayer(player);
+                    classify.accept(context.fresh(), context.balance());
                 }));
     }
 
-    private static void sendActionResult(ServerPlayer player, AuctionActionResultS2CPacket packet) {
-        ServerPlayNetworking.send(player, packet);
-    }
-
-    private static void notifyInboxUpdate(ServerPlayer player) {
-        syncInboxToPlayer(player);
-        player.sendSystemMessage(Component.translatable("economy_ld.auction.item_sent_to_inbox"));
-        sendActionResult(player, new AuctionActionResultS2CPacket(
-                AuctionActionResultS2CPacket.ActionType.ITEM_SENT_TO_INBOX,
-                "",
-                0L
-        ));
+    private static Component itemName(@Nullable AuctionRecord auction) {
+        return auction == null ? Component.literal("?") : EcoNotices.item(auction.itemStack());
     }
 
     private static Long normalizeBuyout(Long rawBuyout, long startPrice, boolean buyoutEnabled) {
         if (!buyoutEnabled || rawBuyout == null || rawBuyout <= 0L) {
             return null;
         }
-        return Math.max(startPrice, rawBuyout);
+        return Math.min(MAX_PRICE, Math.max(startPrice, rawBuyout));
     }
 
-    private static int countMatchingItems(ServerPlayer player, ItemStack template) {
-        ItemStack normalizedTemplate;
-        try {
-            String encoded = ItemStackSerializationUtil.toBase64(template, player.registryAccess());
-            normalizedTemplate = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-        } catch (Exception e) {
-            normalizedTemplate = template;
-        }
-
-        int available = 0;
-        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-            ItemStack stack = player.getInventory().getItem(i);
-            if (stack.isEmpty()) {
-                continue;
-            }
-            ItemStack normalizedStack;
-            try {
-                String encoded = ItemStackSerializationUtil.toBase64(stack.copyWithCount(1), player.registryAccess());
-                normalizedStack = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-            } catch (Exception e) {
-                continue;
-            }
-            if (!ItemStack.isSameItemSameComponents(normalizedStack, normalizedTemplate)) {
-                continue;
-            }
-            available += stack.getCount();
-        }
-        return available;
+    private static void playSuccess(ServerPlayer player) {
+        player.playNotifySound(SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.5f, 1.4f);
     }
 
-    private static int removeMatchingItems(ServerPlayer player, ItemStack template, int wanted) {
-        ItemStack normalizedTemplate;
-        try {
-            String encoded = ItemStackSerializationUtil.toBase64(template, player.registryAccess());
-            normalizedTemplate = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-        } catch (Exception e) {
-            normalizedTemplate = template;
-        }
-
-        int removed = 0;
-        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-            ItemStack stack = player.getInventory().getItem(i);
-            if (stack.isEmpty()) {
-                continue;
-            }
-            ItemStack normalizedStack;
-            try {
-                String encoded = ItemStackSerializationUtil.toBase64(stack.copyWithCount(1), player.registryAccess());
-                normalizedStack = ItemStackSerializationUtil.fromBase64(encoded, player.registryAccess());
-            } catch (Exception e) {
-                continue;
-            }
-            if (!ItemStack.isSameItemSameComponents(normalizedStack, normalizedTemplate)) {
-                continue;
-            }
-            int take = Math.min(wanted - removed, stack.getCount());
-            stack.shrink(take);
-            removed += take;
-            if (removed >= wanted) {
-                break;
-            }
-        }
-        return removed;
-    }
-
-    private static void deliverPending(ServerPlayer player, List<PendingDelivery> deliveries, EconomyManager manager) {
-        if (deliveries == null || deliveries.isEmpty()) {
-            return;
-        }
-
-        for (PendingDelivery delivery : deliveries) {
-            if (delivery.itemStack() != null && !delivery.itemStack().isEmpty()) {
-                ItemStack give = delivery.itemStack().copyWithCount(Math.max(1, delivery.quantity()));
-                if (!player.getInventory().add(give)) {
-                    player.drop(give, false);
-                }
-                continue;
-            }
-            if (delivery.lcAmount() != null && delivery.lcAmount() > 0L) {
-                manager.give(player.getUUID(), player.getName().getString(), delivery.lcAmount());
-            }
-        }
-
-        player.inventoryMenu.sendAllDataToRemote();
+    private static void playFail(ServerPlayer player) {
+        player.playNotifySound(SoundEvents.VILLAGER_NO, SoundSource.PLAYERS, 0.6f, 1.0f);
     }
 
     private record PlaceAuctionResult(boolean success, boolean limitReached, int limit) {
@@ -556,9 +470,13 @@ public final class AuctionNetworking {
     private record BidResult(AuctionRecord current, boolean success) {
     }
 
-    private record BuyoutResult(AuctionRecord current, boolean success) {
+    private record BuyoutResult(AuctionRecord current, boolean success, boolean ownAuction) {
     }
 
     private record CancelResult(AuctionRecord current, boolean success, boolean forbidden) {
     }
+
+    private record FailureContext(@Nullable AuctionRecord fresh, long balance) {
+    }
+
 }

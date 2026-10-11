@@ -64,7 +64,7 @@ public class EconomyCurrencyReward extends Reward {
     @Override
     public void fillConfigGroup(ConfigGroup config) {
         super.fillConfigGroup(config);
-        config.addLong("amount", amount, v -> amount = v, DEFAULT_AMOUNT, 1L, Long.MAX_VALUE)
+        config.addLong("amount", amount, v -> amount = v, DEFAULT_AMOUNT, 1L, net.ledok.economy_ld.db.EconomyDatabase.MAX_BALANCE)
                 .setNameKey("economy_ld.ftbquests.reward.amount");
     }
 
@@ -77,7 +77,10 @@ public class EconomyCurrencyReward extends Reward {
         String username = player.getGameProfile().getName();
         EconomyManager.getInstance().give(player.getUUID(), username, amount)
                 .exceptionally(throwable -> {
-                    EconomyLdMod.LOGGER.error("Failed to grant FTB Quests currency reward to {}", username, throwable);
+                    // FTB Quests has already recorded the claim, so the reward must not just vanish:
+                    // mail it instead, which retries the write through a separate path.
+                    EconomyLdMod.LOGGER.error("Failed to grant FTB Quests currency reward to {}; mailing it instead", username, throwable);
+                    EconomyManager.getInstance().deliverCurrency(player.getUUID(), amount, "QUEST_REWARD");
                     return null;
                 });
 

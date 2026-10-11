@@ -1,24 +1,29 @@
 package net.ledok.economy_ld.client.screen;
 
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.network.packet.s2c.AuctionActionResultS2CPacket;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 public final class AuctionClientState {
     private static final List<AuctionRecord> AUCTIONS = new CopyOnWriteArrayList<>();
     private static final AtomicInteger SYNC_VERSION = new AtomicInteger(0);
-    private static final AtomicInteger ACTION_VERSION = new AtomicInteger(0);
-    private static final AtomicReference<AuctionActionResultS2CPacket> LAST_RESULT = new AtomicReference<>(null);
     private static final AtomicInteger OPEN_VERSION = new AtomicInteger(0);
     private static final java.util.concurrent.atomic.AtomicLong PLAYER_BALANCE = new java.util.concurrent.atomic.AtomicLong(0L);
     private static final AtomicInteger LISTING_FEE_PERCENT = new AtomicInteger(5);
 
     private AuctionClientState() {
+    }
+
+    // Must reset every field to its initial value; state is per-server and must not leak across sessions.
+    public static void clear() {
+        AUCTIONS.clear();
+        SYNC_VERSION.set(0);
+        OPEN_VERSION.set(0);
+        PLAYER_BALANCE.set(0L);
+        LISTING_FEE_PERCENT.set(5);
     }
 
     public static void setAuctions(List<AuctionRecord> auctions) {
@@ -49,19 +54,6 @@ public final class AuctionClientState {
 
     public static int getSyncVersion() {
         return SYNC_VERSION.get();
-    }
-
-    public static void setLastResult(AuctionActionResultS2CPacket result) {
-        LAST_RESULT.set(result);
-        ACTION_VERSION.incrementAndGet();
-    }
-
-    public static AuctionActionResultS2CPacket getLastResult() {
-        return LAST_RESULT.get();
-    }
-
-    public static int getActionVersion() {
-        return ACTION_VERSION.get();
     }
 
     public static void markOpenRequested() {

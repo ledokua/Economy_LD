@@ -11,18 +11,6 @@ public final class DatabaseFactory {
     }
 
     public static EconomyDatabase create(EconomyConfig config, ExecutorService executor) {
-        if ("mariadb".equalsIgnoreCase(config.storageType)) {
-            EconomyConfig.Mariadb maria = config.mariadb;
-            return new MariaDbEconomyDatabase(
-                    maria.host,
-                    maria.port,
-                    maria.database,
-                    maria.username,
-                    maria.password,
-                    executor
-            );
-        }
-
         Path sqlitePath = FabricLoader.getInstance().getGameDir().resolve(config.sqlite.file);
         return new SqliteEconomyDatabase(sqlitePath, executor);
     }

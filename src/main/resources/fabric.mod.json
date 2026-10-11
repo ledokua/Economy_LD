@@ -3,9 +3,16 @@
   "id": "economy_ld",
   "version": "${version}",
   "name": "Economy_LD",
-  "description": "Economy system for servers",
-  "authors": [],
-  "contact": {},
+  "description": "Server economy with player and admin shop blocks, a global auction house with bidding, buyout and anti-snipe, and a delivery inbox for offline rewards. SQLite storage, and physical coins.",
+  "authors": [
+    "LeDok"
+  ],
+  "contact": {
+    "homepage": "https://github.com/ledokua/Economy_LD",
+    "sources": "https://github.com/ledokua/Economy_LD",
+    "issues": "https://github.com/ledokua/Economy_LD/issues",
+    "discord": "ledokua"
+  },
   "license": "MIT",
   "icon": "assets/economy_ld/icon.png",
   "environment": "*",
@@ -21,10 +28,11 @@
     "fabricloader": ">=${loader_version}",
     "fabric-api": "*",
     "minecraft": "${minecraft_version}",
-    "owo": ">=0.12.15",
-    "busylib": "*"
+    "java": ">=21",
+    "vectorlib": ">=0.2.6"
   },
   "suggests": {
+    "busylib": "*",
     "luckperms": "*",
     "ftbquests": "*"
   }

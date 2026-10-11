@@ -3,7 +3,11 @@ package net.ledok.economy_ld.command;
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.LongArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.brigadier.context.CommandContext;
+import com.mojang.brigadier.context.ParsedCommandNode;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
+import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.util.CurrencyFormatter;
 import net.ledok.economy_ld.util.PermissionHelper;
@@ -13,25 +17,16 @@ import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
-import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 
 public final class EcoAdminCommand {
-    private static final SuggestionProvider<CommandSourceStack> KNOWN_PLAYERS = (context, builder) -> {
-        context.getSource().getServer().getPlayerList().getPlayers()
-                .forEach(player -> builder.suggest(player.getName().getString()));
-        return EconomyManager.getInstance().getAllUsernames()
-                .handle((names, error) -> {
-                    if (error == null && names != null) {
-                        names.forEach(builder::suggest);
-                    }
-                    return builder.build();
-                });
-    };
+    private static final SuggestionProvider<CommandSourceStack> KNOWN_PLAYERS = CommandSuggestions.KNOWN_PLAYERS;
+    /** Selectors while one is being typed, otherwise every known name, offline players included. */
+    private static final SuggestionProvider<CommandSourceStack> TARGETS = (context, builder) ->
+            builder.getRemaining().startsWith("@")
+                    ? EntityArgument.players().listSuggestions(context, builder)
+                    : KNOWN_PLAYERS.getSuggestions(context, builder);
 
     private EcoAdminCommand() {
     }
@@ -41,20 +36,9 @@ public final class EcoAdminCommand {
                 .then(Commands.literal("give")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.give", 2))
                         .then(Commands.argument("targets", EntityArgument.players())
+                                .suggests(TARGETS)
                                 .then(Commands.argument("amount", LongArgumentType.longArg(1))
-                                        .executes(ctx -> giveTargets(
-                                                ctx.getSource(),
-                                                EntityArgument.getPlayers(ctx, "targets"),
-                                                LongArgumentType.getLong(ctx, "amount")
-                                        ))))
-                        .then(Commands.argument("player", StringArgumentType.string())
-                                .suggests(KNOWN_PLAYERS)
-                                .then(Commands.argument("amount", LongArgumentType.longArg(1))
-                                        .executes(ctx -> give(
-                                                ctx.getSource(),
-                                                StringArgumentType.getString(ctx, "player"),
-                                                LongArgumentType.getLong(ctx, "amount")
-                                        )))))
+                                        .executes(ctx -> forTargets(ctx, LongArgumentType.getLong(ctx, "amount"), EcoAdminCommand::give)))))
                 .then(Commands.literal("take")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.take", 2))
                         .then(Commands.argument("player", StringArgumentType.string())
@@ -68,20 +52,9 @@ public final class EcoAdminCommand {
                 .then(Commands.literal("set")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.set", 2))
                         .then(Commands.argument("targets", EntityArgument.players())
+                                .suggests(TARGETS)
                                 .then(Commands.argument("amount", LongArgumentType.longArg(0))
-                                        .executes(ctx -> setTargets(
-                                                ctx.getSource(),
-                                                EntityArgument.getPlayers(ctx, "targets"),
-                                                LongArgumentType.getLong(ctx, "amount")
-                                        ))))
-                        .then(Commands.argument("player", StringArgumentType.string())
-                                .suggests(KNOWN_PLAYERS)
-                                .then(Commands.argument("amount", LongArgumentType.longArg(0))
-                                        .executes(ctx -> set(
-                                                ctx.getSource(),
-                                                StringArgumentType.getString(ctx, "player"),
-                                                LongArgumentType.getLong(ctx, "amount")
-                                        )))))
+                                        .executes(ctx -> forTargets(ctx, LongArgumentType.getLong(ctx, "amount"), EcoAdminCommand::set)))))
                 .then(Commands.literal("balance")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.balance", 2))
                         .then(Commands.argument("player", StringArgumentType.string())
@@ -100,57 +73,136 @@ public final class EcoAdminCommand {
                                     : "economy_ld.command.eco.adminmode.off"), false);
                             return 1;
                         }))
+                .then(Commands.literal("history")
+                        .requires(source -> PermissionHelper.check(source, "economy_ld.admin.history", 2))
+                        .then(Commands.argument("player", StringArgumentType.string())
+                                .suggests(KNOWN_PLAYERS)
+                                .executes(ctx -> history(
+                                        ctx.getSource(),
+                                        StringArgumentType.getString(ctx, "player"),
+                                        10
+                                ))
+                                .then(Commands.argument("count", com.mojang.brigadier.arguments.IntegerArgumentType.integer(1, 50))
+                                        .executes(ctx -> history(
+                                                ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "player"),
+                                                com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "count")
+                                        )))))
                 .then(Commands.literal("reload")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.reload", 2))
                         .executes(ctx -> reload(ctx.getSource()))));
     }
 
-    private static int give(CommandSourceStack source, String username, long amount) {
-        resolveKnownPlayer(source, username).thenCompose(target -> EconomyManager.getInstance().give(target.uuid(), target.username(), amount))
-                .whenComplete((ignored, error) -> source.getServer().execute(() -> {
+    private static int history(CommandSourceStack source, String username, int count) {
+        KnownPlayers.resolve(source, username)
+                .thenCompose(target -> EconomyManager.getInstance().getTransactionHistory(target.uuid(), count))
+                .whenComplete((entries, error) -> source.getServer().execute(() -> {
                     if (error != null) {
-                        if (isUnknownPlayer(error)) {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.unknown_player", username));
-                        } else {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.give.error", errorMessage(error)));
-                        }
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.history.error");
                         return;
                     }
-                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.give.success", CurrencyFormatter.format(amount), username), true);
+                    if (entries.isEmpty()) {
+                        source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.history.empty", username), false);
+                        return;
+                    }
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.history.header", username, entries.size()), false);
+                    java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter
+                            .ofPattern("dd.MM HH:mm")
+                            .withZone(java.time.ZoneId.systemDefault());
+                    for (var entry : entries) {
+                        String when = fmt.format(java.time.Instant.ofEpochSecond(entry.timestamp()));
+                        String from = entry.fromName() == null ? "—" : entry.fromName();
+                        String to = entry.toName() == null ? "—" : entry.toName();
+                        String note = entry.note() == null ? "" : " (" + entry.note() + ")";
+                        source.sendSuccess(() -> Component.literal(
+                                "[" + when + "] " + entry.type() + ": " + from + " → " + to + " " +
+                                        CurrencyFormatter.format(entry.amount()) + note
+                        ), false);
+                    }
                 }));
         return 1;
     }
 
-    private static int giveTargets(CommandSourceStack source, Collection<ServerPlayer> targets, long amount) {
-        EconomyManager manager = EconomyManager.getInstance();
-        List<CompletableFuture<Void>> futures = new ArrayList<>();
-        for (ServerPlayer target : targets) {
-            futures.add(manager.give(target.getUUID(), target.getName().getString(), amount)
-                    .whenComplete((ignored, error) -> source.getServer().execute(() -> {
-                        if (error != null) {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.give.error", errorMessage(error)));
-                            return;
-                        }
-                        source.sendSuccess(() -> Component.translatable(
-                                "economy_ld.command.eco.give.success",
-                                CurrencyFormatter.format(amount),
-                                target.getName().getString()
-                        ), true);
-                    })));
+    /**
+     * Runs a by-name handler for every player a selector matched. A plain name that matches nobody
+     * online falls back to the wallet table, so offline players are reachable by name.
+     */
+    private static int forTargets(CommandContext<CommandSourceStack> ctx, long amount, NamedHandler handler)
+            throws CommandSyntaxException {
+        CommandSourceStack source = ctx.getSource();
+        Collection<ServerPlayer> targets;
+        try {
+            targets = EntityArgument.getPlayers(ctx, "targets");
+        } catch (CommandSyntaxException e) {
+            String raw = rawArgument(ctx, "targets");
+            if (raw != null && raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                raw = raw.substring(1, raw.length() - 1);
+            }
+            if (raw == null || raw.isEmpty() || raw.startsWith("@") || raw.contains("-")) {
+                throw e;
+            }
+            handler.run(source, KnownPlayers.resolve(source, raw), raw, amount);
+            return 1;
         }
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+        for (ServerPlayer target : targets) {
+            String name = target.getName().getString();
+            handler.run(source, CompletableFuture.completedFuture(new KnownPlayers.Resolved(target.getUUID(), name)), name, amount);
+        }
         return targets.size();
     }
 
+    @FunctionalInterface
+    private interface NamedHandler {
+        void run(CommandSourceStack source, CompletableFuture<KnownPlayers.Resolved> target, String username, long amount);
+    }
+
+    private static String rawArgument(CommandContext<CommandSourceStack> ctx, String name) {
+        for (ParsedCommandNode<CommandSourceStack> node : ctx.getNodes()) {
+            if (node.getNode().getName().equals(name)) {
+                return node.getRange().get(ctx.getInput());
+            }
+        }
+        return null;
+    }
+
+    private static void give(CommandSourceStack source, CompletableFuture<KnownPlayers.Resolved> resolved, String username, long amount) {
+        EconomyManager manager = EconomyManager.getInstance();
+        resolved.thenCompose(target -> manager.give(target.uuid(), target.username(), amount)
+                        .thenCompose(v -> logQuietly("ADMIN_GIVE", target, amount, source))
+                        .thenApply(v -> target))
+                .whenComplete((target, error) -> source.getServer().execute(() -> {
+                    if (error != null) {
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.give.error");
+                        return;
+                    }
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.give.success",
+                            CurrencyFormatter.format(amount), target.username()), true);
+                }));
+    }
+
+    /**
+     * The balance change has already committed, so a failed log line must not report the command as failed:
+     * an admin who retries would give twice.
+     */
+    private static CompletableFuture<Void> logQuietly(String type, KnownPlayers.Resolved target, long amount,
+                                                      CommandSourceStack source) {
+        return EconomyManager.getInstance()
+                .logTransaction(type, null, target.uuid(), amount, "by " + source.getTextName())
+                .exceptionally(e -> {
+                    EconomyLdMod.LOGGER.warn("Failed to log {} for {}", type, target.username(), e);
+                    return null;
+                });
+    }
+
     private static int take(CommandSourceStack source, String username, long amount) {
-        resolveKnownPlayer(source, username).thenCompose(target -> EconomyManager.getInstance().take(target.uuid(), target.username(), amount))
+        EconomyManager manager = EconomyManager.getInstance();
+        KnownPlayers.resolve(source, username).thenCompose(target -> manager.take(target.uuid(), target.username(), amount)
+                        .thenCompose(success -> Boolean.TRUE.equals(success)
+                                ? manager.logTransaction("ADMIN_TAKE", target.uuid(), null, amount, "by " + source.getTextName()).thenApply(v -> success)
+                                : CompletableFuture.completedFuture(success)))
                 .whenComplete((success, error) -> source.getServer().execute(() -> {
                     if (error != null) {
-                        if (isUnknownPlayer(error)) {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.unknown_player", username));
-                        } else {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.take.error", errorMessage(error)));
-                        }
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.take.error");
                         return;
                     }
                     if (!success) {
@@ -162,41 +214,19 @@ public final class EcoAdminCommand {
         return 1;
     }
 
-    private static int set(CommandSourceStack source, String username, long amount) {
-        resolveKnownPlayer(source, username).thenCompose(target -> EconomyManager.getInstance().set(target.uuid(), target.username(), amount))
-                .whenComplete((ignored, error) -> source.getServer().execute(() -> {
+    private static void set(CommandSourceStack source, CompletableFuture<KnownPlayers.Resolved> resolved, String username, long amount) {
+        EconomyManager manager = EconomyManager.getInstance();
+        resolved.thenCompose(target -> manager.set(target.uuid(), target.username(), amount)
+                        .thenCompose(v -> logQuietly("ADMIN_SET", target, amount, source))
+                        .thenApply(v -> target))
+                .whenComplete((target, error) -> source.getServer().execute(() -> {
                     if (error != null) {
-                        if (isUnknownPlayer(error)) {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.unknown_player", username));
-                        } else {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.set.error", errorMessage(error)));
-                        }
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.set.error");
                         return;
                     }
-                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.set.success", username, CurrencyFormatter.format(amount)), true);
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.set.success",
+                            target.username(), CurrencyFormatter.format(amount)), true);
                 }));
-        return 1;
-    }
-
-    private static int setTargets(CommandSourceStack source, Collection<ServerPlayer> targets, long amount) {
-        EconomyManager manager = EconomyManager.getInstance();
-        List<CompletableFuture<Void>> futures = new ArrayList<>();
-        for (ServerPlayer target : targets) {
-            futures.add(manager.set(target.getUUID(), target.getName().getString(), amount)
-                    .whenComplete((ignored, error) -> source.getServer().execute(() -> {
-                        if (error != null) {
-                            source.sendFailure(Component.translatable("economy_ld.command.eco.set.error", errorMessage(error)));
-                            return;
-                        }
-                        source.sendSuccess(() -> Component.translatable(
-                                "economy_ld.command.eco.set.success",
-                                target.getName().getString(),
-                                CurrencyFormatter.format(amount)
-                        ), true);
-                    })));
-        }
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
-        return targets.size();
     }
 
     private static int balance(CommandSourceStack source, String username) {
@@ -229,38 +259,5 @@ public final class EcoAdminCommand {
                     source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.reload.success"), true);
                 }));
         return 1;
-    }
-
-    private static CompletableFuture<ResolvedPlayer> resolveKnownPlayer(CommandSourceStack source, String username) {
-        ServerPlayer onlineMatch = source.getServer().getPlayerList().getPlayers().stream()
-                .filter(player -> player.getName().getString().equalsIgnoreCase(username))
-                .findFirst()
-                .orElse(null);
-        if (onlineMatch != null) {
-            return CompletableFuture.completedFuture(new ResolvedPlayer(onlineMatch.getUUID(), onlineMatch.getName().getString()));
-        }
-
-        return EconomyManager.getInstance().getUuidByUsername(username).thenCompose(uuidOpt -> {
-            if (uuidOpt.isEmpty()) {
-                return CompletableFuture.failedFuture(new IllegalArgumentException("UNKNOWN_PLAYER:" + username));
-            }
-            return EconomyManager.getInstance().getUsernameByUuid(uuidOpt.get())
-                    .thenApply(nameOpt -> new ResolvedPlayer(uuidOpt.get(), nameOpt.orElse(username)));
-        });
-    }
-
-    private static boolean isUnknownPlayer(Throwable error) {
-        String message = errorMessage(error);
-        return message != null && message.startsWith("UNKNOWN_PLAYER:");
-    }
-
-    private static String errorMessage(Throwable error) {
-        if (error instanceof CompletionException && error.getCause() != null) {
-            return error.getCause().getMessage();
-        }
-        return error.getMessage();
-    }
-
-    private record ResolvedPlayer(UUID uuid, String username) {
     }
 }

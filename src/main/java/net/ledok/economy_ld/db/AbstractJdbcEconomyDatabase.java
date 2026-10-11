@@ -1,7 +1,6 @@
 package net.ledok.economy_ld.db;
 
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.auction.PendingDelivery;
 import net.ledok.economy_ld.shop.ShopRecord;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.ledok.economy_ld.util.ItemStackSerializationUtil;
@@ -36,8 +35,6 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     protected abstract Connection connection() throws SQLException;
 
     protected abstract String transactionsSchema();
-
-    protected abstract String pendingDeliveriesSchema();
 
     protected abstract String upsertShopSql();
 
@@ -94,8 +91,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         """);
                 ensureColumnExists(conn, "auctions", "quantity", "INT NOT NULL DEFAULT 1");
                 ensureColumnExists(conn, "auctions", "buyout_price", "BIGINT");
-                statement.executeUpdate(pendingDeliveriesSchema());
-                ensureColumnExists(conn, "pending_deliveries", "expires_at", "BIGINT NOT NULL DEFAULT 0");
+                MailSql.createTables(statement);
                 statement.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS player_auction_limits (
                             uuid         VARCHAR(36) PRIMARY KEY,
@@ -103,6 +99,12 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         )
                         """);
                 statement.executeUpdate(transactionsSchema());
+                // Lookups that run on every shop open, every expiry pass (each second) and every
+                // history query; without them each one scans a table that only grows.
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_listings_shop ON shop_listings (shop_id)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS auctions_status_expires ON auctions (status, expires_at)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS transactions_from ON transactions (from_uuid)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS transactions_to ON transactions (to_uuid)");
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to initialize schema", e);
             }
@@ -227,7 +229,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
             try (Connection conn = connection()) {
                 upsertWallet(conn, uuid, username);
                 try (PreparedStatement ps = conn.prepareStatement(
-                        "UPDATE wallets SET username = ?, balance = balance + ? WHERE uuid = ?")) {
+                        "UPDATE wallets SET username = ?, balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                     ps.setString(1, username);
                     ps.setLong(2, delta);
                     ps.setString(3, uuid.toString());
@@ -237,6 +239,120 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 throw new RuntimeException("Failed to add balance for uuid=" + uuid, e);
             }
         }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> takeBalance(UUID uuid, String username, long amount) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                upsertWallet(conn, uuid, username);
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE wallets SET balance = balance - ? WHERE uuid = ? AND balance >= ?")) {
+                    ps.setLong(1, amount);
+                    ps.setString(2, uuid.toString());
+                    ps.setLong(3, amount);
+                    return ps.executeUpdate() > 0;
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to take balance for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<List<TopBalance>> getTopBalances(int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            int normalizedLimit = Math.max(1, Math.min(100, limit));
+            try (Connection conn = connection();
+                 PreparedStatement ps = conn.prepareStatement(
+                         "SELECT username, balance FROM wallets ORDER BY balance DESC LIMIT ?")) {
+                ps.setInt(1, normalizedLimit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    List<TopBalance> top = new ArrayList<>();
+                    while (rs.next()) {
+                        top.add(new TopBalance(rs.getString("username"), rs.getLong("balance")));
+                    }
+                    return top;
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to load top balances", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<List<TransactionEntry>> getTransactionHistory(UUID uuid, int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            int normalizedLimit = Math.max(1, Math.min(100, limit));
+            try (Connection conn = connection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         SELECT t.type, t.amount, t.note, t.timestamp,
+                                fw.username AS from_name, tw.username AS to_name
+                         FROM transactions t
+                         LEFT JOIN wallets fw ON fw.uuid = t.from_uuid
+                         LEFT JOIN wallets tw ON tw.uuid = t.to_uuid
+                         WHERE t.from_uuid = ? OR t.to_uuid = ?
+                         ORDER BY t.id DESC LIMIT ?
+                         """)) {
+                ps.setString(1, uuid.toString());
+                ps.setString(2, uuid.toString());
+                ps.setInt(3, normalizedLimit);
+                try (ResultSet rs = ps.executeQuery()) {
+                    List<TransactionEntry> entries = new ArrayList<>();
+                    while (rs.next()) {
+                        entries.add(new TransactionEntry(
+                                rs.getString("type"),
+                                rs.getString("from_name"),
+                                rs.getString("to_name"),
+                                rs.getLong("amount"),
+                                rs.getString("note"),
+                                rs.getLong("timestamp")
+                        ));
+                    }
+                    return entries;
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to load transaction history for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Void> logTransaction(String type, UUID fromUuid, UUID toUuid, long amount, String note) {
+        return CompletableFuture.runAsync(() -> {
+            try (Connection conn = connection()) {
+                insertTransaction(conn, type, fromUuid, toUuid, amount, note);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to log transaction " + type, e);
+            }
+        }, executor);
+    }
+
+    protected void insertTransaction(Connection conn, String type, UUID fromUuid, UUID toUuid, long amount, String note) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO transactions (type, from_uuid, to_uuid, amount, note, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """)) {
+            ps.setString(1, type);
+            if (fromUuid == null) {
+                ps.setNull(2, java.sql.Types.VARCHAR);
+            } else {
+                ps.setString(2, fromUuid.toString());
+            }
+            if (toUuid == null) {
+                ps.setNull(3, java.sql.Types.VARCHAR);
+            } else {
+                ps.setString(3, toUuid.toString());
+            }
+            ps.setLong(4, amount);
+            if (note == null) {
+                ps.setNull(5, java.sql.Types.VARCHAR);
+            } else {
+                ps.setString(5, note);
+            }
+            ps.setLong(6, System.currentTimeMillis() / 1000L);
+            ps.executeUpdate();
+        }
     }
 
     @Override
@@ -261,7 +377,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     }
 
                     try (PreparedStatement debit = conn.prepareStatement("UPDATE wallets SET balance = balance - ? WHERE uuid = ?");
-                         PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = balance + ? WHERE uuid = ?")) {
+                         PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                         debit.setLong(1, amount);
                         debit.setString(2, fromUuid.toString());
                         debit.executeUpdate();
@@ -270,6 +386,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         credit.setString(2, toUuid.toString());
                         credit.executeUpdate();
                     }
+                    insertTransaction(conn, "PAY", fromUuid, toUuid, amount, null);
                     conn.commit();
                     return true;
                 } catch (Exception e) {
@@ -334,12 +451,28 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Void> deleteShop(UUID shopId) {
-        return CompletableFuture.runAsync(() -> {
-            try (Connection conn = connection();
-                 PreparedStatement ps = conn.prepareStatement("DELETE FROM shops WHERE id = ?")) {
-                ps.setString(1, shopId.toString());
-                ps.executeUpdate();
+    public CompletableFuture<List<ShopListing>> deleteShop(UUID shopId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    List<ShopListing> listings = readListings(conn, shopId);
+                    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM shop_listings WHERE shop_id = ?")) {
+                        ps.setString(1, shopId.toString());
+                        ps.executeUpdate();
+                    }
+                    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM shops WHERE id = ?")) {
+                        ps.setString(1, shopId.toString());
+                        ps.executeUpdate();
+                    }
+                    conn.commit();
+                    return listings;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to delete shop " + shopId, e);
             }
@@ -389,25 +522,64 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     @Override
     public CompletableFuture<List<ShopListing>> getListings(UUID shopId) {
         return CompletableFuture.supplyAsync(() -> {
-            try (Connection conn = connection();
-                 PreparedStatement ps = conn.prepareStatement("SELECT * FROM shop_listings WHERE shop_id = ?")) {
-                ps.setString(1, shopId.toString());
-                try (ResultSet rs = ps.executeQuery()) {
-                    List<ShopListing> listings = new ArrayList<>();
-                    while (rs.next()) {
-                        UUID id = UUID.fromString(rs.getString("id"));
-                        ItemStack stack = ItemStackSerializationUtil.fromBase64(rs.getString("item_nbt"));
-                        Long priceBuy = rs.getObject("price_buy") == null ? null : rs.getLong("price_buy");
-                        Long priceSell = rs.getObject("price_sell") == null ? null : rs.getLong("price_sell");
-                        int perOp = rs.getInt("per_op");
-                        Long buyCap = rs.getObject("buy_cap") == null ? null : rs.getLong("buy_cap");
-                        Long stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
-                        listings.add(new ShopListing(id, shopId, stack, priceBuy, priceSell, perOp, buyCap, stock));
-                    }
-                    return listings;
-                }
+            try (Connection conn = connection()) {
+                return readListings(conn, shopId);
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to load listings for shop " + shopId, e);
+            }
+        }, executor);
+    }
+
+    private static List<ShopListing> readListings(Connection conn, UUID shopId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT * FROM shop_listings WHERE shop_id = ?")) {
+            ps.setString(1, shopId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                List<ShopListing> listings = new ArrayList<>();
+                while (rs.next()) {
+                    UUID id = UUID.fromString(rs.getString("id"));
+                    ItemStack stack = ItemStackSerializationUtil.fromBase64(rs.getString("item_nbt"));
+                    Long priceBuy = rs.getObject("price_buy") == null ? null : rs.getLong("price_buy");
+                    Long priceSell = rs.getObject("price_sell") == null ? null : rs.getLong("price_sell");
+                    int perOp = rs.getInt("per_op");
+                    Long buyCap = rs.getObject("buy_cap") == null ? null : rs.getLong("buy_cap");
+                    Long stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
+                    listings.add(new ShopListing(id, shopId, stack, priceBuy, priceSell, perOp, buyCap, stock));
+                }
+                return listings;
+            }
+        }
+    }
+
+    @Override
+    public CompletableFuture<Optional<ShopListing>> removeListingReturningStock(UUID shopId, UUID listingId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    Optional<ShopListing> listing = readListings(conn, shopId).stream()
+                            .filter(l -> l.id().equals(listingId)).findFirst();
+                    if (listing.isEmpty()) {
+                        conn.rollback();
+                        return Optional.<ShopListing>empty();
+                    }
+                    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM shop_listings WHERE id = ? AND shop_id = ?")) {
+                        ps.setString(1, listingId.toString());
+                        ps.setString(2, shopId.toString());
+                        if (ps.executeUpdate() != 1) {
+                            conn.rollback();
+                            return Optional.<ShopListing>empty();
+                        }
+                    }
+                    conn.commit();
+                    return listing;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to remove listing " + listingId, e);
             }
         }, executor);
     }
@@ -477,18 +649,20 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int quantity) {
+    public CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int ops, int expectedPerOp, long expectedPriceBuy) {
         return CompletableFuture.supplyAsync(() -> {
+            int normalizedOps = Math.max(1, ops);
             try (Connection conn = connection()) {
                 conn.setAutoCommit(false);
                 try {
                     upsertWallet(conn, buyerUuid, buyerUsername);
 
                     long priceBuy;
+                    int perOp;
                     Long stock;
                     boolean adminShop = false;
                     try (PreparedStatement q = conn.prepareStatement("""
-                            SELECT sl.price_buy, sl.stock, s.is_admin
+                            SELECT sl.price_buy, sl.per_op, sl.stock, s.is_admin
                             FROM shop_listings sl
                             JOIN shops s ON s.id = sl.shop_id
                             WHERE sl.id = ?
@@ -504,12 +678,19 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                                 return false;
                             }
                             priceBuy = rs.getLong("price_buy");
+                            perOp = Math.max(1, rs.getInt("per_op"));
                             stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
                             adminShop = rs.getBoolean("is_admin");
                         }
                     }
+                    // Abort if the owner edited the deal between the buyer's sync and this purchase
+                    if (perOp != expectedPerOp || priceBuy != expectedPriceBuy) {
+                        conn.rollback();
+                        return false;
+                    }
 
-                    long total = priceBuy;
+                    long items = (long) perOp * normalizedOps;
+                    long total = priceBuy * normalizedOps;
                     long balance;
                     try (PreparedStatement q = conn.prepareStatement("SELECT balance FROM wallets WHERE uuid = ?")) {
                         q.setString(1, buyerUuid.toString());
@@ -521,7 +702,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         conn.rollback();
                         return false;
                     }
-                    if (!adminShop && stock != null && stock < quantity) {
+                    if (!adminShop && stock != null && stock < items) {
                         conn.rollback();
                         return false;
                     }
@@ -534,7 +715,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     UUID ownerUuid = findShopOwnerUuidForListing(conn, listingId);
                     if (ownerUuid != null) {
                         ensureWalletExists(conn, ownerUuid);
-                        try (PreparedStatement creditOwner = conn.prepareStatement("UPDATE wallets SET balance = balance + ? WHERE uuid = ?")) {
+                        try (PreparedStatement creditOwner = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                             creditOwner.setLong(1, total);
                             creditOwner.setString(2, ownerUuid.toString());
                             creditOwner.executeUpdate();
@@ -542,11 +723,12 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     }
                     if (!adminShop && stock != null) {
                         try (PreparedStatement dec = conn.prepareStatement("UPDATE shop_listings SET stock = stock - ? WHERE id = ?")) {
-                            dec.setInt(1, quantity);
+                            dec.setLong(1, items);
                             dec.setString(2, listingId.toString());
                             dec.executeUpdate();
                         }
                     }
+                    insertTransaction(conn, "SHOP_BUY", buyerUuid, ownerUuid, total, items + " items");
 
                     conn.commit();
                     return true;
@@ -563,17 +745,19 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int quantity) {
+    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell) {
         return CompletableFuture.supplyAsync(() -> {
+            int normalizedOps = Math.max(1, ops);
             try (Connection conn = connection()) {
                 conn.setAutoCommit(false);
                 try {
                     upsertWallet(conn, sellerUuid, sellerUsername);
 
                     long priceSell;
+                    int perOp;
                     Long stock;
                     Long buyCap;
-                    try (PreparedStatement q = conn.prepareStatement("SELECT price_sell, stock, buy_cap FROM shop_listings WHERE id = ?")) {
+                    try (PreparedStatement q = conn.prepareStatement("SELECT price_sell, per_op, stock, buy_cap FROM shop_listings WHERE id = ?")) {
                         q.setString(1, listingId.toString());
                         try (ResultSet rs = q.executeQuery()) {
                             if (!rs.next()) {
@@ -585,19 +769,26 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                                 return false;
                             }
                             priceSell = rs.getLong("price_sell");
+                            perOp = Math.max(1, rs.getInt("per_op"));
                             stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
                             buyCap = rs.getObject("buy_cap") == null ? null : rs.getLong("buy_cap");
                         }
                     }
+                    // Abort if the owner edited the deal between the seller's sync and this sale
+                    if (perOp != expectedPerOp || priceSell != expectedPriceSell) {
+                        conn.rollback();
+                        return false;
+                    }
 
-                    long total = priceSell;
+                    long items = (long) perOp * normalizedOps;
+                    long total = priceSell * normalizedOps;
                     boolean adminShop = isAdminShopForListing(conn, listingId);
                     if (adminShop) {
-                        if (buyCap == null || buyCap < quantity) {
+                        if (buyCap == null || buyCap < items) {
                             conn.rollback();
                             return false;
                         }
-                    } else if (stock != null && buyCap != null && stock + quantity > buyCap) {
+                    } else if (stock != null && buyCap != null && stock + items > buyCap) {
                         conn.rollback();
                         return false;
                     }
@@ -622,24 +813,25 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             debitOwner.executeUpdate();
                         }
                     }
-                    try (PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = balance + ? WHERE uuid = ?")) {
+                    try (PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                         credit.setLong(1, total);
                         credit.setString(2, sellerUuid.toString());
                         credit.executeUpdate();
                     }
                     if (adminShop) {
                         try (PreparedStatement decCap = conn.prepareStatement("UPDATE shop_listings SET buy_cap = buy_cap - ? WHERE id = ?")) {
-                            decCap.setInt(1, quantity);
+                            decCap.setLong(1, items);
                             decCap.setString(2, listingId.toString());
                             decCap.executeUpdate();
                         }
                     } else if (stock != null) {
                         try (PreparedStatement inc = conn.prepareStatement("UPDATE shop_listings SET stock = stock + ? WHERE id = ?")) {
-                            inc.setInt(1, quantity);
+                            inc.setLong(1, items);
                             inc.setString(2, listingId.toString());
                             inc.executeUpdate();
                         }
                     }
+                    insertTransaction(conn, "SHOP_SELL", ownerUuid, sellerUuid, total, items + " items");
 
                     conn.commit();
                     return true;
@@ -714,6 +906,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             debit.setString(2, sellerUuid.toString());
                             debit.executeUpdate();
                         }
+                        insertTransaction(conn, "AUCTION_FEE", sellerUuid, null, listingFee, null);
                     }
 
                     try (PreparedStatement insert = conn.prepareStatement("""
@@ -752,7 +945,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount) {
+    public CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount,
+                                               long antiSnipeWindowSeconds, long antiSnipeExtensionSeconds) {
         return CompletableFuture.supplyAsync(() -> {
             long normalizedBid = Math.max(1L, bidAmount);
             try (Connection conn = connection()) {
@@ -818,7 +1012,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     if (previousBidderRaw != null && !previousBidderRaw.isBlank()) {
                         UUID previousBidder = UUID.fromString(previousBidderRaw);
                         ensureWalletExists(conn, previousBidder);
-                        try (PreparedStatement refund = conn.prepareStatement("UPDATE wallets SET balance = balance + ? WHERE uuid = ?")) {
+                        try (PreparedStatement refund = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                             refund.setLong(1, currentBid);
                             refund.setString(2, previousBidder.toString());
                             refund.executeUpdate();
@@ -831,6 +1025,17 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         update.setString(2, bidderUuid.toString());
                         update.setString(3, auctionId.toString());
                         update.executeUpdate();
+                    }
+
+                    // Anti-snipe: a bid landing in the last moments extends the auction so
+                    // others get a chance to answer.
+                    long now = System.currentTimeMillis() / 1000L;
+                    if (antiSnipeWindowSeconds > 0 && expiresAt - now < antiSnipeWindowSeconds) {
+                        try (PreparedStatement extend = conn.prepareStatement("UPDATE auctions SET expires_at = ? WHERE id = ?")) {
+                            extend.setLong(1, now + Math.max(antiSnipeWindowSeconds, antiSnipeExtensionSeconds));
+                            extend.setString(2, auctionId.toString());
+                            extend.executeUpdate();
+                        }
                     }
 
                     conn.commit();
@@ -861,8 +1066,11 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     int quantity;
                     Long buyoutPrice;
                     String status;
+                    long currentBid;
+                    String previousBidderRaw;
+                    long expiresAt;
                     try (PreparedStatement ps = conn.prepareStatement("""
-                            SELECT seller_uuid, item_nbt, quantity, buyout_price, status
+                            SELECT seller_uuid, item_nbt, quantity, buyout_price, status, current_bid, bidder_uuid, expires_at
                             FROM auctions WHERE id = ?
                             """)) {
                         ps.setString(1, auctionId.toString());
@@ -876,9 +1084,16 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             quantity = Math.max(1, rs.getInt("quantity"));
                             buyoutPrice = rs.getObject("buyout_price") == null ? null : rs.getLong("buyout_price");
                             status = rs.getString("status");
+                            currentBid = rs.getLong("current_bid");
+                            previousBidderRaw = rs.getString("bidder_uuid");
+                            expiresAt = rs.getLong("expires_at");
                         }
                     }
-                    if (buyoutPrice == null || !"ACTIVE".equalsIgnoreCase(status)) {
+                    // An expired auction belongs to its high bidder until settlement runs, and a bid that
+                    // has reached the buyout price can't be undercut by buying out for less.
+                    if (buyoutPrice == null || !"ACTIVE".equalsIgnoreCase(status)
+                            || expiresAt <= System.currentTimeMillis() / 1000L
+                            || (previousBidderRaw != null && !previousBidderRaw.isBlank() && currentBid >= buyoutPrice)) {
                         conn.rollback();
                         return false;
                     }
@@ -903,11 +1118,23 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         debit.executeUpdate();
                     }
 
+                    // Return the escrowed bid to the current highest bidder — their money
+                    // was taken when they bid and the buyout supersedes them.
+                    if (previousBidderRaw != null && !previousBidderRaw.isBlank()) {
+                        UUID previousBidder = UUID.fromString(previousBidderRaw);
+                        ensureWalletExists(conn, previousBidder);
+                        try (PreparedStatement refund = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
+                            refund.setLong(1, currentBid);
+                            refund.setString(2, previousBidder.toString());
+                            refund.executeUpdate();
+                        }
+                    }
+
                     long tax = (buyoutPrice * normalizedTax) / 100L;
                     long sellerPayout = Math.max(0L, buyoutPrice - tax);
                     ensureWalletExists(conn, sellerUuid);
                     if (sellerPayout > 0) {
-                        try (PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = balance + ? WHERE uuid = ?")) {
+                        try (PreparedStatement credit = conn.prepareStatement("UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
                             credit.setLong(1, sellerPayout);
                             credit.setString(2, sellerUuid.toString());
                             credit.executeUpdate();
@@ -926,7 +1153,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         update.executeUpdate();
                     }
 
-                    enqueuePendingItem(conn, buyerUuid, itemNbt, quantity, "AUCTION_BUYOUT_ITEM");
+                    MailSql.insertSystem(conn, buyerUuid, "AUCTION_BUYOUT_ITEM", itemNbt, quantity, 0L);
+                    insertTransaction(conn, "AUCTION_BUYOUT", buyerUuid, sellerUuid, buyoutPrice, "tax " + tax);
 
                     conn.commit();
                     return true;
@@ -983,7 +1211,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         return false;
                     }
 
-                    enqueuePendingItem(conn, UUID.fromString(sellerUuidRaw), itemNbt, quantity, "AUCTION_CANCELLED_RETURN");
+                    MailSql.insertSystem(conn, UUID.fromString(sellerUuidRaw), "AUCTION_CANCELLED_RETURN", itemNbt, quantity, 0L);
 
                     try (PreparedStatement update = conn.prepareStatement("UPDATE auctions SET status = ? WHERE id = ?")) {
                         update.setString(1, "CANCELLED");
@@ -1049,7 +1277,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                                 String bidderRaw = rs.getString("bidder_uuid");
 
                                 if (bidderRaw == null || bidderRaw.isBlank()) {
-                                    enqueuePendingItem(conn, sellerUuid, itemNbt, quantity, "AUCTION_EXPIRED_RETURN");
+                                    MailSql.insertSystem(conn, sellerUuid, "AUCTION_EXPIRED_RETURN", itemNbt, quantity, 0L);
                                     allAffected.add(sellerUuid);
                                     try (PreparedStatement update = conn.prepareStatement("UPDATE auctions SET status = ? WHERE id = ?")) {
                                         update.setString(1, "EXPIRED");
@@ -1063,10 +1291,11 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                                 long tax = (currentBid * normalizedTax) / 100L;
                                 long payout = Math.max(0L, currentBid - tax);
                                 if (payout > 0) {
-                                    enqueuePendingLc(conn, sellerUuid, payout, "AUCTION_SOLD_PAYOUT");
+                                    MailSql.insertSystem(conn, sellerUuid, "AUCTION_SOLD_PAYOUT", null, 0, payout);
+                                    insertTransaction(conn, "AUCTION_SOLD", bidderUuid, sellerUuid, currentBid, "tax " + tax);
                                 }
                                 allAffected.add(sellerUuid);
-                                enqueuePendingItem(conn, bidderUuid, itemNbt, quantity, "AUCTION_WON_ITEM");
+                                MailSql.insertSystem(conn, bidderUuid, "AUCTION_WON_ITEM", itemNbt, quantity, 0L);
                                 allAffected.add(bidderUuid);
                                 try (PreparedStatement update = conn.prepareStatement("UPDATE auctions SET status = ? WHERE id = ?")) {
                                     update.setString(1, "SOLD");
@@ -1090,214 +1319,154 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
         }, executor);
     }
 
-    @Override
-    public CompletableFuture<List<PendingDelivery>> getPendingDeliveries(UUID playerUuid) {
-        return CompletableFuture.supplyAsync(() -> {
-            List<PendingDelivery> deliveries = new ArrayList<>();
-            long now = System.currentTimeMillis() / 1000L;
-            try (Connection conn = connection();
-                 PreparedStatement ps = conn.prepareStatement("""
-                        SELECT id, item_nbt, quantity, lc_amount, reason, expires_at
-                        FROM pending_deliveries
-                        WHERE player_uuid = ?
-                          AND (expires_at <= 0 OR expires_at >= ?)
-                        ORDER BY id ASC
-                        """)) {
-                ps.setString(1, playerUuid.toString());
-                ps.setLong(2, now);
-                try (ResultSet rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        long id = rs.getLong("id");
-                        String itemNbt = rs.getString("item_nbt");
-                        ItemStack stack = itemNbt == null ? null : ItemStackSerializationUtil.fromBase64(itemNbt);
-                        int quantity = Math.max(0, rs.getInt("quantity"));
-                        Long lcAmount = rs.getObject("lc_amount") == null ? null : rs.getLong("lc_amount");
-                        String reason = rs.getString("reason");
-                        long expiresAt = rs.getLong("expires_at");
-                        deliveries.add(new PendingDelivery(id, playerUuid, stack, quantity, lcAmount, reason, expiresAt));
-                    }
-                }
-                return deliveries;
-            } catch (SQLException e) {
-                throw new RuntimeException("Failed to get pending deliveries for " + playerUuid, e);
-            }
-        }, executor);
-    }
+    // ---------------------------------------------------------------- mail (queries in MailSql)
 
     @Override
-    public CompletableFuture<Boolean> deliveryBelongsToPlayer(long deliveryId, UUID playerUuid) {
+    public CompletableFuture<Long> sendMail(net.ledok.economy_ld.mail.MailDraft draft) {
         return CompletableFuture.supplyAsync(() -> {
-            try (Connection conn = connection();
-                 PreparedStatement ps = conn.prepareStatement(
-                         "SELECT COUNT(*) AS cnt FROM pending_deliveries WHERE id = ? AND player_uuid = ?")) {
-                ps.setLong(1, deliveryId);
-                ps.setString(2, playerUuid.toString());
-                try (ResultSet rs = ps.executeQuery()) {
-                    return rs.next() && rs.getInt("cnt") > 0;
-                }
-            } catch (SQLException e) {
-                throw new RuntimeException("Failed to validate delivery ownership", e);
-            }
-        }, executor);
-    }
-
-    @Override
-    public CompletableFuture<Optional<PendingDelivery>> claimSingleDelivery(long deliveryId) {
-        return CompletableFuture.supplyAsync(() -> {
-            long now = System.currentTimeMillis() / 1000L;
             try (Connection conn = connection()) {
                 conn.setAutoCommit(false);
                 try {
-                    try (PreparedStatement deleteExpired = conn.prepareStatement(
-                            "DELETE FROM pending_deliveries WHERE expires_at > 0 AND expires_at < ?")) {
-                        deleteExpired.setLong(1, now);
-                        deleteExpired.executeUpdate();
-                    }
-
-                    PendingDelivery delivery = null;
-                    try (PreparedStatement select = conn.prepareStatement("""
-                            SELECT id, player_uuid, item_nbt, quantity, lc_amount, reason, expires_at
-                            FROM pending_deliveries
-                            WHERE id = ?
-                              AND (expires_at <= 0 OR expires_at >= ?)
-                            """)) {
-                        select.setLong(1, deliveryId);
-                        select.setLong(2, now);
-                        try (ResultSet rs = select.executeQuery()) {
-                            if (rs.next()) {
-                                String playerUuidRaw = rs.getString("player_uuid");
-                                UUID playerUuid = playerUuidRaw == null ? null : UUID.fromString(playerUuidRaw);
-                                String itemNbt = rs.getString("item_nbt");
-                                ItemStack stack = itemNbt == null ? null : ItemStackSerializationUtil.fromBase64(itemNbt);
-                                int quantity = Math.max(0, rs.getInt("quantity"));
-                                Long lcAmount = rs.getObject("lc_amount") == null ? null : rs.getLong("lc_amount");
-                                String reason = rs.getString("reason");
-                                long expiresAt = rs.getLong("expires_at");
-                                delivery = new PendingDelivery(rs.getLong("id"), playerUuid, stack, quantity, lcAmount, reason, expiresAt);
-                            }
-                        }
-                    }
-
-                    if (delivery != null) {
-                        try (PreparedStatement delete = conn.prepareStatement("DELETE FROM pending_deliveries WHERE id = ?")) {
-                            delete.setLong(1, deliveryId);
-                            delete.executeUpdate();
-                        }
-                    }
+                    long id = MailSql.insert(conn, draft);
                     conn.commit();
-                    return Optional.ofNullable(delivery);
-                } catch (Exception e) {
+                    return id;
+                } catch (SQLException e) {
                     conn.rollback();
                     throw e;
                 } finally {
                     conn.setAutoCommit(true);
                 }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to claim pending delivery id=" + deliveryId, e);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to send mail", e);
             }
         }, executor);
     }
 
     @Override
-    public CompletableFuture<List<PendingDelivery>> claimAllDeliveries(UUID playerUuid) {
+    public CompletableFuture<List<net.ledok.economy_ld.mail.Mail>> listMail(UUID player) {
         return CompletableFuture.supplyAsync(() -> {
-            List<PendingDelivery> deliveries = new ArrayList<>();
-            long now = System.currentTimeMillis() / 1000L;
+            try (Connection conn = connection()) {
+                return MailSql.list(conn, player);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to list mail for " + player, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Integer> countUnreadMail(UUID player) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return MailSql.countUnread(conn, player);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to count mail for " + player, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Void> markMailRead(UUID player, long mailId) {
+        return CompletableFuture.runAsync(() -> {
+            try (Connection conn = connection()) {
+                MailSql.markRead(conn, player, mailId);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to mark mail " + mailId + " read", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Optional<net.ledok.economy_ld.mail.Mail>> claimMail(UUID player, long mailId) {
+        return CompletableFuture.supplyAsync(() -> {
             try (Connection conn = connection()) {
                 conn.setAutoCommit(false);
                 try {
-                    try (PreparedStatement deleteExpired = conn.prepareStatement(
-                            "DELETE FROM pending_deliveries WHERE expires_at > 0 AND expires_at < ?")) {
-                        deleteExpired.setLong(1, now);
-                        deleteExpired.executeUpdate();
-                    }
-                    try (PreparedStatement select = conn.prepareStatement("""
-                            SELECT id, item_nbt, quantity, lc_amount, reason, expires_at
-                            FROM pending_deliveries
-                            WHERE player_uuid = ?
-                              AND (expires_at <= 0 OR expires_at >= ?)
-                            ORDER BY id ASC
-                            """)) {
-                        select.setString(1, playerUuid.toString());
-                        select.setLong(2, now);
-                        try (ResultSet rs = select.executeQuery()) {
-                            while (rs.next()) {
-                                long id = rs.getLong("id");
-                                String itemNbt = rs.getString("item_nbt");
-                                ItemStack stack = itemNbt == null ? null : ItemStackSerializationUtil.fromBase64(itemNbt);
-                                int quantity = Math.max(0, rs.getInt("quantity"));
-                                Long lcAmount = rs.getObject("lc_amount") == null ? null : rs.getLong("lc_amount");
-                                String reason = rs.getString("reason");
-                                long expiresAt = rs.getLong("expires_at");
-                                deliveries.add(new PendingDelivery(id, playerUuid, stack, quantity, lcAmount, reason, expiresAt));
-                            }
-                        }
-                    }
-                    try (PreparedStatement delete = conn.prepareStatement(
-                            "DELETE FROM pending_deliveries WHERE player_uuid = ? AND (expires_at <= 0 OR expires_at >= ?)")) {
-                        delete.setString(1, playerUuid.toString());
-                        delete.setLong(2, now);
-                        delete.executeUpdate();
-                    }
+                    Optional<net.ledok.economy_ld.mail.Mail> mail = MailSql.claim(conn, player, mailId,
+                            (c, uuid, coins, id) -> {
+                                ensureWalletExists(c, uuid);
+                                try (PreparedStatement credit = c.prepareStatement(
+                                        "UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
+                                    credit.setLong(1, coins);
+                                    credit.setString(2, uuid.toString());
+                                    credit.executeUpdate();
+                                }
+                                insertTransaction(c, "MAIL_CLAIM", null, uuid, coins, "mail:" + id);
+                            });
                     conn.commit();
-                    return deliveries;
-                } catch (Exception e) {
+                    return mail;
+                } catch (SQLException e) {
                     conn.rollback();
                     throw e;
                 } finally {
                     conn.setAutoCommit(true);
                 }
-            } catch (Exception e) {
-                throw new RuntimeException("Failed to claim all pending deliveries for " + playerUuid, e);
-            }
-        }, executor);
-    }
-
-    @Override
-    public CompletableFuture<Void> cleanExpiredDeliveries() {
-        return CompletableFuture.runAsync(() -> {
-            long now = System.currentTimeMillis() / 1000L;
-            try (Connection conn = connection();
-                 PreparedStatement delete = conn.prepareStatement(
-                         "DELETE FROM pending_deliveries WHERE expires_at > 0 AND expires_at < ?")) {
-                delete.setLong(1, now);
-                delete.executeUpdate();
             } catch (SQLException e) {
-                throw new RuntimeException("Failed to cleanup expired pending deliveries", e);
+                throw new RuntimeException("Failed to claim mail " + mailId + " for " + player, e);
             }
         }, executor);
     }
 
     @Override
-    public CompletableFuture<Void> enqueueCurrencyDelivery(UUID playerUuid, long amount, String reason) {
-        if (amount <= 0L) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("amount must be > 0"));
-        }
-        String safeReason = reason == null || reason.isBlank() ? "EXTERNAL_DELIVERY" : reason;
+    public CompletableFuture<Boolean> deleteMail(UUID player, long mailId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return MailSql.delete(conn, player, mailId);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to delete mail " + mailId, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Integer> deleteReadMail(UUID player) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return MailSql.deleteRead(conn, player);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to delete read mail for " + player, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> recallMail(long mailId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    boolean recalled = MailSql.recall(conn, mailId);
+                    conn.commit();
+                    return recalled;
+                } catch (SQLException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to recall mail " + mailId, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<List<net.ledok.economy_ld.mail.SentMail>> listSentMail(UUID sender, int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return MailSql.sent(conn, sender, limit);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to list sent mail", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Void> cleanExpiredMail() {
         return CompletableFuture.runAsync(() -> {
             try (Connection conn = connection()) {
-                enqueuePendingLc(conn, playerUuid, amount, safeReason);
+                MailSql.cleanExpired(conn);
             } catch (SQLException e) {
-                throw new RuntimeException("Failed to enqueue currency delivery for " + playerUuid, e);
-            }
-        }, executor);
-    }
-
-    @Override
-    public CompletableFuture<Void> enqueueItemDelivery(UUID playerUuid, ItemStack stack, int quantity, String reason) {
-        if (stack == null || stack.isEmpty()) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("stack must not be empty"));
-        }
-        if (quantity <= 0) {
-            return CompletableFuture.failedFuture(new IllegalArgumentException("quantity must be > 0"));
-        }
-        String safeReason = reason == null || reason.isBlank() ? "EXTERNAL_DELIVERY" : reason;
-        String itemNbt = net.ledok.economy_ld.util.ItemStackSerializationUtil.toBase64(stack.copyWithCount(1));
-        return CompletableFuture.runAsync(() -> {
-            try (Connection conn = connection()) {
-                enqueuePendingItem(conn, playerUuid, itemNbt, quantity, safeReason);
-            } catch (SQLException e) {
-                throw new RuntimeException("Failed to enqueue item delivery for " + playerUuid, e);
+                throw new RuntimeException("Failed to clean expired mail", e);
             }
         }, executor);
     }
@@ -1474,42 +1643,6 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 expiresAt,
                 status
         );
-    }
-
-    private void enqueuePendingItem(Connection conn, UUID playerUuid, String itemNbt, int quantity, String reason) throws SQLException {
-        long now = System.currentTimeMillis() / 1000L;
-        long expiresAt = now + 172800L;
-        try (PreparedStatement ps = conn.prepareStatement("""
-                INSERT INTO pending_deliveries (player_uuid, item_nbt, quantity, lc_amount, reason, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """)) {
-            ps.setString(1, playerUuid.toString());
-            ps.setString(2, itemNbt);
-            ps.setInt(3, Math.max(1, quantity));
-            ps.setNull(4, java.sql.Types.BIGINT);
-            ps.setString(5, reason);
-            ps.setLong(6, now);
-            ps.setLong(7, expiresAt);
-            ps.executeUpdate();
-        }
-    }
-
-    private void enqueuePendingLc(Connection conn, UUID playerUuid, long amount, String reason) throws SQLException {
-        long now = System.currentTimeMillis() / 1000L;
-        long expiresAt = now + 172800L;
-        try (PreparedStatement ps = conn.prepareStatement("""
-                INSERT INTO pending_deliveries (player_uuid, item_nbt, quantity, lc_amount, reason, created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """)) {
-            ps.setString(1, playerUuid.toString());
-            ps.setNull(2, java.sql.Types.VARCHAR);
-            ps.setNull(3, java.sql.Types.INTEGER);
-            ps.setLong(4, Math.max(0L, amount));
-            ps.setString(5, reason);
-            ps.setLong(6, now);
-            ps.setLong(7, expiresAt);
-            ps.executeUpdate();
-        }
     }
 
     protected void upsertWallet(Connection conn, UUID uuid, String username) throws SQLException {

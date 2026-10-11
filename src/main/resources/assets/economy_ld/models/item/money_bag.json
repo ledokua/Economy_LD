@@ -1,0 +1,26 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "economy_ld:item/money_bag"
+  },
+  "overrides": [
+    {
+      "predicate": {
+        "economy_ld:bag_tier": 0.3
+      },
+      "model": "economy_ld:item/money_bag_2"
+    },
+    {
+      "predicate": {
+        "economy_ld:bag_tier": 0.6
+      },
+      "model": "economy_ld:item/money_bag_3"
+    },
+    {
+      "predicate": {
+        "economy_ld:bag_tier": 0.9
+      },
+      "model": "economy_ld:item/money_bag_4"
+    }
+  ]
+}

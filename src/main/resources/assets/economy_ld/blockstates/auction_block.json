@@ -1,0 +1,8 @@
+{
+  "variants": {
+    "facing=north": { "model": "economy_ld:block/auction_block" },
+    "facing=east":  { "model": "economy_ld:block/auction_block", "y": 90 },
+    "facing=south": { "model": "economy_ld:block/auction_block", "y": 180 },
+    "facing=west":  { "model": "economy_ld:block/auction_block", "y": 270 }
+  }
+}

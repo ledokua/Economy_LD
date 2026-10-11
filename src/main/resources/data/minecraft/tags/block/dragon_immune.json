@@ -1,0 +1,7 @@
+{
+  "replace": false,
+  "values": [
+    "economy_ld:shop_block",
+    "economy_ld:admin_shop_block"
+  ]
+}

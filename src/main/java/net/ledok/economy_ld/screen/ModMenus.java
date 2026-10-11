@@ -9,7 +9,6 @@ import net.minecraft.world.inventory.MenuType;
 
 public final class ModMenus {
     public static MenuType<ShopBrowseScreenHandler> SHOP_BROWSE;
-    public static MenuType<ShopPriceInputScreenHandler> SHOP_PRICE_INPUT;
 
     private ModMenus() {
     }
@@ -19,11 +18,6 @@ public final class ModMenus {
                 BuiltInRegistries.MENU,
                 id("shop_browse"),
                 new MenuType<>(ShopBrowseScreenHandler::new, FeatureFlags.VANILLA_SET)
-        );
-        SHOP_PRICE_INPUT = Registry.register(
-                BuiltInRegistries.MENU,
-                id("shop_price_input"),
-                new MenuType<>(ShopPriceInputScreenHandler::new, FeatureFlags.VANILLA_SET)
         );
     }
 
