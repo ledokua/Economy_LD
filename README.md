@@ -7,11 +7,11 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.2. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default), unclaimed items and coins included; see [Mail](#mail).
 
-Version 1.0 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
+Version 1.0.2 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
 
 ## Contents
@@ -105,6 +105,7 @@ the stack's picture grows with it: one coin up to 16, two up to 32, three up to 
 | Right-click with a money bag | Opens the bag (see below) |
 | Sneak + right-click with coins or a bag | Every coin and bag you carry is deposited — hotbar, inventory and off-hand |
 | `/withdraw <amount>` | Takes the amount from your wallet and pays it out in the fewest coins: 12,345 LC is 1 gold, 23 silver and 45 bronze |
+| The wallet bar in [Eden_LD](../Eden_LD)'s Mail tab | Shows your balance; **Withdraw** an amount as coins, or **Deposit all** you carry |
 | `/deposit` | Same as sneak + right-click, without holding anything |
 
 A withdrawal is refused before anything is taken when the coins would not fit in your 36 main inventory
@@ -313,10 +314,10 @@ the item's name or id, `@mod` matches the namespace, `#tag` matches an item tag 
 Enchanted and Miscellaneous.
 
 The bid field in the auction house is seeded with `current bid + 1` when you select a row, and **BID sends
-immediately with no confirmation** — only BUY NOW asks first. Narrow windows are handled differently per
-screen: below 620 canvas pixels the auction house drops its sidebar, the SELLER and BUYOUT columns and the
-small item-id line under each name; below 680 the shop keeps every column but drops its sidebar, the
-listing count, your balance readout and that item-id line.
+immediately with no confirmation** — only BUY NOW asks first. Small windows and high GUI scales never hide
+anything: when the window is narrower than the full layout (740 wide for the shop, 660 for the auction
+house), the whole screen is drawn smaller instead, so the sidebar, the balance and every column stay on
+screen.
 
 **Feedback** arrives as toasts in the bottom-right corner, lifted above the hunger and air rows, 160 wide
 and taller when the text is long, drawn by one HUD overlay rather than by the screens — so a purchase
@@ -587,6 +588,11 @@ EconomyMail.list(uuid); EconomyMail.claim(player, id); EconomyMail.claimAll(play
 EconomyEvents.MAIL_CHANGED.add(player -> { … });      // someone's mail changed (null = everyone's)
 
 EconomyEvents.PURCHASE.add((player, shopId, adminShop, item, count, price) -> { … });
+EconomyEvents.COINS_MOVED.add(player -> { … });      // a coin deposit or withdrawal committed
+
+// A wallet bar of your own (Eden_LD's Mail tab uses these): server thread, with Economy_LD's toasts.
+CoinNetworking.withdraw(serverPlayer, amount);       // wallet → coins; refused when they don't fit
+CoinNetworking.depositAll(serverPlayer);             // every coin and money bag carried → wallet
 CurrencyFormatter.format(amount);                    // "1,250 LC", with the configured symbol
 ```
 
@@ -597,8 +603,10 @@ CurrencyFormatter.format(amount);                    // "1,250 LC", with the con
 - `MAIL_CHANGED` fires on the server thread, at most once per player per tick, when a mail arrives or is
   read, claimed, deleted or recalled (null: a mail to everyone).
 - `PURCHASE` fires only on a shop purchase (not on sells, auctions or payments), it
-  runs on the server thread after the transaction has committed, and it cannot cancel anything. There is no
-  balance-changed event — consumers that need a live balance keep their own cache.
+  runs on the server thread after the transaction has committed, and it cannot cancel anything.
+- `COINS_MOVED` fires on the server thread after a coin deposit or withdrawal has committed — from a
+  right-click, a command or a wallet bar. It is not a general balance-changed event: shop, auction and
+  `/pay` money does not fire it, so consumers that need a live balance otherwise keep their own cache.
 - **Deliveries need a reason code.** It picks the mail's title and groups deliveries: `DUEL_WIN`,
   `DUEL_DRAW_REFUND`, `DUNGEON_*`, `RAID_*`, `ARENA_*` and `PLAYER_PAYMENT:<name>` have their own titles;
   anything else is a *Reward*, and a blank code becomes `EXTERNAL_DELIVERY`. `deliverItem` ignores the
@@ -618,7 +626,7 @@ CurrencyFormatter.format(amount);                    // "1,250 LC", with the con
 
 **Screen parts for tutorials.** The shop screen names its parts for VectorLib's `Spotlight` (an NPCs_LD dialog
 line's `highlight` field, its `part_shown` condition): `economy_ld:shop/balance` (the opener's balance under the
-title — hidden in the compact layout), `economy_ld:shop/buy/<item id>` and `economy_ld:shop/sell/<item id>` (a
+title), `economy_ld:shop/buy/<item id>` and `economy_ld:shop/sell/<item id>` (a
 listing's BUY / SELL button, e.g. `economy_ld:shop/buy/minecraft:emerald`). The ids are stable — dialogs store
 them. They light up only on a VectorLib 0.6.0+ runtime.
 

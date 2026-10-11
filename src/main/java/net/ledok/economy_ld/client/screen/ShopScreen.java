@@ -61,7 +61,7 @@ import java.util.stream.Collectors;
 public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
     private static final UUID ZERO_UUID = new UUID(0L, 0L);
     private static final float ROW_H = 52, ROW_GAP = 4, HEADER_H = 50, FOOTER_H = 46, SEARCH_H = 30, COL_H = 18;
-    private static final EcoLayout LAYOUT = new EcoLayout(780, 460, 500, 300);
+    private static final EcoLayout LAYOUT = new EcoLayout(780, 460, 740, 300);
 
     // Shop accent is purple; buy is green, remove is red.
     private static final WidgetStyle BTN_PURPLE = flatButton(0xFF9A77E8, 0xFFAA8AF0, 0xFFC4AFFF);
@@ -88,7 +88,6 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
     private SortMode sortMode = SortMode.NAME;
     private ItemCategory activeCat = ItemCategory.ALL;
     private String searchQuery = "";
-    private boolean compact;
 
     private int lastSyncVersion = -1;
 
@@ -139,7 +138,6 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         body.sizing(Sizing.fill(), Sizing.expand());
         sidebar = body.item(Flex.column().gap(2).padding(Insets.of(4)).backgroundFill(t.surfaceAlt(), t.hairline(), 1));
         sidebar.sizing(Sizing.fixed(100), Sizing.fill());
-        sidebar.visible(!compact);
         rebuildSidebar(t);
         contentArea = body.item(Flex.column().gap(4).padding(Insets.of(4)));
         contentArea.sizing(Sizing.expand(), Sizing.fill());
@@ -166,8 +164,6 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         balanceLabel = sub.item(TextNode.of("").color(purple(t)).scale(0.75f));
         // Named parts, so tutorials (VectorLib Spotlight, NPCs_LD dialogs) can point at them. Ids are stable.
         balanceLabel.id(PART_BALANCE);
-        countLabel.visible(!compact);
-        balanceLabel.visible(!compact);
         title.item(sub);
         header.item(title);
 
@@ -182,16 +178,16 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         header.item(search.size(140, 24));
         List<String> sortLabels = new ArrayList<>();
         for (SortMode m : SortMode.values()) sortLabels.add(m.label());
-        header.item(Dropdown.of(compact ? 84 : 110, sortLabels, sortMode.label(), v -> {
+        header.item(Dropdown.of(110, sortLabels, sortMode.label(), v -> {
             for (SortMode m : SortMode.values()) {
                 if (m.label().equals(v)) { sortMode = m; break; }
             }
             menu.setPage(0);
             refreshContent();
         }));
-        newListingButton = Button.of(compact ? 32 : 120,
-                compact ? "+" : I18n.get("economy_ld.screen.shop.btn.new_listing"), this::openItemPicker);
-        newListingButton.size(compact ? 32 : 120, 24).style(BTN_PURPLE);
+        newListingButton = Button.of(120,
+                I18n.get("economy_ld.screen.shop.btn.new_listing"), this::openItemPicker);
+        newListingButton.size(120, 24).style(BTN_PURPLE);
         header.item(newListingButton);
         header.item(Button.icon(32, Icons::gear, this::toggleTheme).size(32, 24)).tooltip(Component.translatable("economy_ld.screen.theme_toggle"));
         header.item(Button.icon(32, Icons::close, this::onClose).size(32, 24));
@@ -242,7 +238,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
             return;
         }
 
-        int priceW = compact ? 60 : 80, stockW = compact ? 50 : 90;
+        int priceW = 80, stockW = 90;
         int actionsW = canManage ? (adminShop ? 112 : 176) : 106;
         // Column header gets a right inset matching the scrollbar lane, so it lines up with the rows.
         Flex colH = contentArea.item(Flex.row().gap(8).padding(Insets.of(4, 15, 4, 4)).alignItems(Align.CENTER)
@@ -843,10 +839,8 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         txt.sizing(Sizing.expand(), Sizing.content());
         Label name = txt.item(Label.of(40, line1).color(t.ink()));
         name.sizing(Sizing.fill(), Sizing.content());
-        if (!compact) {
-            Label id = txt.item(Label.of(40, line2).color(t.inkDim()).scale(0.75f));
-            id.sizing(Sizing.fill(), Sizing.content());
-        }
+        Label id = txt.item(Label.of(40, line2).color(t.inkDim()).scale(0.75f));
+        id.sizing(Sizing.fill(), Sizing.content());
         cellFlex.item(txt);
         return cellFlex;
     }
@@ -867,10 +861,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
 
     @Override
     protected void onCanvasResized(float width, float height) {
-        boolean wasCompact = compact;
-        compact = LAYOUT.shellWidth(width) < 680;
-        if (compact != wasCompact) buildAll();
-        else LAYOUT.resize(canvas, root);
+        LAYOUT.resize(canvas, root);
     }
 
     @Override

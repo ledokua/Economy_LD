@@ -57,7 +57,7 @@ import java.util.stream.Collectors;
  */
 public class AuctionScreen extends CanvasScreen {
     private static final float ROW_H = 40, ROW_GAP = 4, HEADER_H = 46, COL_H = 18, ACTION_H = 36, TABS_H = 26, SIDEBAR_W = 100;
-    private static final EcoLayout LAYOUT = new EcoLayout(800, 460, 500, 300);
+    private static final EcoLayout LAYOUT = new EcoLayout(800, 460, 660, 300);
     private static final String TIME_ENDED_KEY = "economy_ld.screen.auction.time.ended";
     /** The server clamps start and buyout prices to this (a compile-time constant, inlined on the client). */
     private static final long MAX_PRICE = AuctionNetworking.MAX_PRICE;
@@ -85,7 +85,6 @@ public class AuctionScreen extends CanvasScreen {
     private ItemCategory activeCat = ItemCategory.ALL;
     private SortMode sortMode = SortMode.TIME_LEFT;
     private String searchQuery = "";
-    private boolean compact;
 
     private int lastSyncVersion = -1;
 
@@ -132,7 +131,6 @@ public class AuctionScreen extends CanvasScreen {
         body.sizing(Sizing.fill(), Sizing.expand());
         sidebar = body.item(Flex.column().gap(2).padding(Insets.of(4)).backgroundFill(t.surfaceAlt(), t.hairline(), 1));
         sidebar.sizing(Sizing.fixed(SIDEBAR_W), Sizing.fill());
-        sidebar.visible(!compact);
         rebuildSidebar(t);
         Flex main = body.item(Flex.column().gap(4).padding(Insets.of(4)));
         main.sizing(Sizing.expand(), Sizing.fill());
@@ -172,15 +170,15 @@ public class AuctionScreen extends CanvasScreen {
 
         List<String> sortLabels = new ArrayList<>();
         for (SortMode m : SortMode.values()) sortLabels.add(m.label());
-        header.item(Dropdown.of(compact ? 84 : 110, sortLabels, sortMode.label(), v -> {
+        header.item(Dropdown.of(110, sortLabels, sortMode.label(), v -> {
             for (SortMode m : SortMode.values()) {
                 if (m.label().equals(v)) { sortMode = m; break; }
             }
             refreshContent();
         }));
-        Button list = Button.of(compact ? 32 : 100,
-                compact ? "+" : I18n.get("economy_ld.screen.auction.list_item"), this::openItemPicker);
-        list.size(compact ? 32 : 100, 24).style(BTN_AMBER);
+        Button list = Button.of(100,
+                I18n.get("economy_ld.screen.auction.list_item"), this::openItemPicker);
+        list.size(100, 24).style(BTN_AMBER);
         header.item(list);
         header.item(Button.icon(32, Icons::gear, this::toggleTheme).size(28, 24)).tooltip(Component.translatable("economy_ld.screen.theme_toggle"));
         header.item(Button.icon(32, Icons::close, this::onClose).size(28, 24));
@@ -316,28 +314,22 @@ public class AuctionScreen extends CanvasScreen {
         Label nameL = itemTxt.item(Label.of(40, a.itemStack().getHoverName().getString()
                 + (a.quantity() > 1 ? " ×" + a.quantity() : "")).color(t.ink()));
         nameL.sizing(Sizing.fill(), Sizing.content());
-        if (!compact) {
-            Label idL = itemTxt.item(Label.of(40, a.itemStack().getItem().toString()).color(t.inkDim()).scale(0.75f));
-            idL.sizing(Sizing.fill(), Sizing.content());
-        }
+        Label idL = itemTxt.item(Label.of(40, a.itemStack().getItem().toString()).color(t.inkDim()).scale(0.75f));
+        idL.sizing(Sizing.fill(), Sizing.content());
         itemCell.item(itemTxt);
         row.item(itemCell);
 
-        int bW = compact ? 64 : 92, tW = compact ? 58 : 84;
+        int bW = 92, tW = 84;
         int timeColor = remaining > 86400 ? t.inkMid() : remaining > 3600 ? t.warning() : t.danger();
         row.item(cellC(EcoWidgets.formatTime(remaining, TIME_ENDED_KEY), tW, timeColor));
 
-        if (!compact) {
-            Label seller = Label.of(92, a.sellerName() + (isMine ? " " + I18n.get("economy_ld.screen.auction.you") : ""))
-                    .color(isMine ? t.warning() : t.inkMid()).scale(0.95f).align(TextNode.Align.CENTER);
-            row.item(seller);
-        }
+        Label seller = Label.of(92, a.sellerName() + (isMine ? " " + I18n.get("economy_ld.screen.auction.you") : ""))
+                .color(isMine ? t.warning() : t.inkMid()).scale(0.95f).align(TextNode.Align.CENTER);
+        row.item(seller);
 
-        if (!compact) {
-            row.item(a.buyoutAvailable()
-                    ? moneyCell(a.buyoutPrice(), bW, 0xFFB07820)
-                    : cellC("–", bW, t.inkDim()));
-        }
+        row.item(a.buyoutAvailable()
+                ? moneyCell(a.buyoutPrice(), bW, 0xFFB07820)
+                : cellC("–", bW, t.inkDim()));
         int bidColor = isMyBid ? t.warning() : hasBids ? t.success() : t.inkMid();
         row.item(moneyCell(a.currentBid(), bW, bidColor));
         return row;
@@ -369,11 +361,11 @@ public class AuctionScreen extends CanvasScreen {
         Flex colH = contentArea.item(Flex.row().gap(6).padding(Insets.of(4, 15, 4, 4)).alignItems(Align.CENTER)
                 .backgroundFill(t.surfaceAlt()));
         colH.sizing(Sizing.fill(), Sizing.fixed(COL_H));
-        int bW = compact ? 64 : 92, tW = compact ? 58 : 84;
+        int bW = 92, tW = 84;
         colH.item(hCellE(I18n.get("economy_ld.screen.auction.col.item"), t.inkMid()));
         colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.time_left"), tW, t.inkMid()));
-        if (!compact) colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.seller"), 92, t.inkMid()));
-        if (!compact) colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.buyout"), bW, t.inkMid()));
+        colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.seller"), 92, t.inkMid()));
+        colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.buyout"), bW, t.inkMid()));
         colH.item(hCellC(I18n.get("economy_ld.screen.auction.col.current_bid"), bW, t.inkMid()));
 
         UUID myUuid = Minecraft.getInstance().player != null ? Minecraft.getInstance().player.getUUID() : null;
@@ -878,10 +870,7 @@ public class AuctionScreen extends CanvasScreen {
 
     @Override
     protected void onCanvasResized(float width, float height) {
-        boolean wasCompact = compact;
-        compact = LAYOUT.shellWidth(width) < 620;
-        if (compact != wasCompact) buildAll();
-        else LAYOUT.resize(canvas, shell);
+        LAYOUT.resize(canvas, shell);
     }
 
     @Override

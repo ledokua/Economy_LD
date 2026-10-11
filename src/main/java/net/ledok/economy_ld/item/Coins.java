@@ -1,6 +1,7 @@
 package net.ledok.economy_ld.item;
 
 import net.ledok.economy_ld.EconomyLdMod;
+import net.ledok.economy_ld.api.EconomyEvents;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.network.AuctionNetworking;
 import net.ledok.economy_ld.network.EcoNotices;
@@ -150,6 +151,7 @@ public final class Coins {
                         playCoinSound(online);
                         EcoNotices.toast(online, Severity.SUCCESS, "economy_ld.coin.toast.deposited", EcoNotices.money(total));
                     }
+                    EconomyEvents.fireCoinsMoved(uuid);
                 }));
     }
 
@@ -233,6 +235,7 @@ public final class Coins {
                         }
                         playCoinSound(online);
                         EcoNotices.droppedItems(online, dropped);
+                        EconomyEvents.fireCoinsMoved(uuid);
                     }
                     onDone.accept(error == null && Boolean.TRUE.equals(taken), error);
                 }));

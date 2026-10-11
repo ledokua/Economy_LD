@@ -41,4 +41,19 @@ public final class EconomyEvents {
     public static void fireMailChanged(@org.jetbrains.annotations.Nullable UUID player) {
         for (MailChanged l : MAIL_CHANGED) l.onMailChanged(player);
     }
+
+    /**
+     * A player's coins moved between their wallet and their inventory — a deposit or a withdrawal
+     * committed — so their balance changed. Fired on the server thread after the database write.
+     */
+    @FunctionalInterface
+    public interface CoinsMoved {
+        void onCoinsMoved(UUID player);
+    }
+
+    public static final List<CoinsMoved> COINS_MOVED = new CopyOnWriteArrayList<>();
+
+    public static void fireCoinsMoved(UUID player) {
+        for (CoinsMoved l : COINS_MOVED) l.onCoinsMoved(player);
+    }
 }

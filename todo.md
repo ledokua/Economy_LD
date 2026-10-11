@@ -27,6 +27,9 @@ needs a README pass too.
   - Money bag: click silver onto bronze → bag; click coins onto the bag; right-click it in the inventory to
     take coins out until it collapses back into a single stack; the tie color changes at 100, 10,000 and
     1,000,000.
+  - Eden Mail tab wallet bar: balance shows; Withdraw with too little money, with a full inventory and
+    normally; Deposit all with and without coins; the balance updates after each, and after a right-click
+    deposit or `/withdraw` while the tab is open.
   - Bag screen (right-click the bag in hand): take 1 / 10 / stack of each coin, including bronze from a
     silver-only bag (change); TAKE ALL; DEPOSIT; the screen closes when the bag is gone; works from the
     off-hand too.
@@ -42,9 +45,8 @@ needs a README pass too.
 
 ## Design decisions still open
 
-- [ ] **Wallet bar has no screen.** The inbox screen and its WITHDRAW / DEPOSIT ALL bar went away when the
-      inbox became mail; `WalletActionC2SPacket` is still registered but nothing sends it. Coins come out
-      through `/withdraw` and the money bag screen only. Put the bar in Eden_LD's Mail tab, or drop the packet.
+- [x] **Wallet bar** (2026-10-11) — lives in Eden_LD's Mail tab now (balance, Withdraw, Deposit all), via
+      `CoinNetworking.withdraw` / `depositAll` and the `COINS_MOVED` event; the orphaned wallet packet is gone.
 
 - [ ] **Mail expiry** — the inbox became mail (read in Eden_LD); expiry is now `mail.systemExpiryDays` (7)
       and `mail.maxExpiryDays` (30), but expired mail is still deleted with its items and coins, on
