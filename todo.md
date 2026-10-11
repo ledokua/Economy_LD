@@ -7,14 +7,22 @@ needs a README pass too.
 
 - [x] **Mod icon** — the gold coin, scaled to 128×128 (`assets/economy_ld/icon.png`). Replace it with a
       dedicated icon whenever you like.
-- [ ] **CHANGELOG.md** — at least an initial 1.0 entry.
-- [ ] **Commit and push.** Everything lives only in the working tree and the index on `main`; `HEAD` is
-      still the owo-lib build, so a clone today gets the old mod entirely.
-- [ ] **`libs/` is staged correctly now, keep it that way.** `VectorLib-fabric-0.2.6.jar` is staged to match
-      `vectorlib_version=0.2.6`. The alternative is to gitignore `libs/` and document the copy step
-      instead — decide before committing.
+- [x] **CHANGELOG.md** — 1.0.1 (the 1.0 release) and 1.0.2.
+- [x] **Commit and push.** 1.0.1 and 1.0.2 are committed and pushed to `origin/main` (2026-10-11).
+- [x] **`libs/`** — `VectorLib-fabric-0.2.6.jar` is committed to match `vectorlib_version=0.2.6`; keep the
+      two in step when VectorLib is bumped.
 - [ ] **Tag the release commit** — there are no tags yet.
-- [ ] **In-game test pass** — nothing since round 1 has been tested in game. Checklist:
+- [ ] **In-game test pass.** Tested live on 2026-10-11 (Economy_LD 1.0.2 + Eden_LD 1.1.4, deployed to the
+      server, the pack and Prism the same day):
+  - [x] The server starts cleanly with both: the database opens, nothing from either mod in the log.
+  - [x] Joining works on the new pack; Eden's mailbox (now carrying the balance) arrives without errors.
+  - [x] Eden Mail tab wallet bar: **Withdraw** of 1,231 paid 43 coins (12 silver, 31 bronze) and
+        **Deposit all** put the 1,231 back — `COIN_WITHDRAW` and `COIN_DEPOSIT` rows in the database;
+        the owner saw it working.
+  - [x] A plain coin deposit by another player (52 LC, `COIN_DEPOSIT`).
+  - [x] Staff mail to everyone (Eden Moderation window) sent.
+
+  Still to test:
   - Two worlds in one single-player session (the crash fix), and a client joining a server creates no
     `economy_ld.db` of its own.
   - `/eco give <offline name> 100`, `/eco set <offline name> 0`, `/eco give @a 10`; each writes a row in
@@ -27,8 +35,8 @@ needs a README pass too.
   - Money bag: click silver onto bronze → bag; click coins onto the bag; right-click it in the inventory to
     take coins out until it collapses back into a single stack; the tie color changes at 100, 10,000 and
     1,000,000.
-  - Eden Mail tab wallet bar: balance shows; Withdraw with too little money, with a full inventory and
-    normally; Deposit all with and without coins; the balance updates after each, and after a right-click
+  - Eden Mail tab wallet bar, the edge cases: Withdraw with too little money and with a full inventory
+    (refused, balance untouched); Deposit all with no coins; the balance updating after a right-click
     deposit or `/withdraw` while the tab is open.
   - Bag screen (right-click the bag in hand): take 1 / 10 / stack of each coin, including bronze from a
     silver-only bag (change); TAKE ALL; DEPOSIT; the screen closes when the bag is gone; works from the
@@ -39,8 +47,9 @@ needs a README pass too.
     armor or the off-hand.
   - Shops: a second player can't break your shop; staff can, and the stock lands in your inventory, or in
     a *Shop removed* mail when you're offline; TNT and a creeper next to a shop leave it standing.
-  - Screens at GUI scale 1 on a large monitor (centered panel, not stretched) and at scale 4 on a small
-    window (panel scales down, columns intact); the coin glyph wherever `LC` used to be; a long auction list scrolls
+  - Screens at GUI scale 3 and 4 on 1920×1080 (1.0.2: the whole shop / auction house scales down, sidebar,
+    balance and every column still visible), at GUI scale 1 on a large monitor (centered panel, not
+    stretched); the coin glyph wherever `LC` used to be; a long auction list scrolls
     smoothly.
 
 ## Design decisions still open
