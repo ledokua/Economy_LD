@@ -57,7 +57,7 @@ import java.util.stream.Collectors;
  */
 public class AuctionScreen extends CanvasScreen {
     private static final float ROW_H = 40, ROW_GAP = 4, HEADER_H = 46, COL_H = 18, ACTION_H = 36, TABS_H = 26, SIDEBAR_W = 100;
-    private static final EcoLayout LAYOUT = new EcoLayout(800, 460, 660, 300);
+    private static final EcoLayout LAYOUT = new EcoLayout(800, 460, 660, 360);
     private static final String TIME_ENDED_KEY = "economy_ld.screen.auction.time.ended";
     /** The server clamps start and buyout prices to this (a compile-time constant, inlined on the client). */
     private static final long MAX_PRICE = AuctionNetworking.MAX_PRICE;

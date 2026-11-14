@@ -74,6 +74,11 @@ public final class EconomyManager {
         net.ledok.economy_ld.db.MailSql.setSystemExpiryDays(config.mail.systemExpiryDays);
         this.database = opened;
         logger.info("Economy database opened ({})", config.sqlite.file);
+        // Daily sell counts only matter for today; a week back is plenty for questions afterwards.
+        opened.pruneDailySales(net.ledok.economy_ld.shop.ShopDay.key(config.shop, 7)).exceptionally(e -> {
+            logger.warn("Failed to prune old daily shop sales", e);
+            return 0;
+        });
     }
 
     /** Whether a server is running and the database is open. */
@@ -230,8 +235,9 @@ public final class EconomyManager {
         return requireDatabase().deleteShop(shopId);
     }
 
-    public CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap) {
-        return requireDatabase().addListing(shopId, item, priceBuy, priceSell, perOp, buyCap);
+    public CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                              Long dailyLimit) {
+        return requireDatabase().addListing(shopId, item, priceBuy, priceSell, perOp, buyCap, dailyLimit);
     }
 
     public CompletableFuture<List<ShopListing>> getListings(UUID shopId) {
@@ -246,8 +252,9 @@ public final class EconomyManager {
         return requireDatabase().removeListing(listingId);
     }
 
-    public CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap) {
-        return requireDatabase().updateListing(listingId, priceBuy, priceSell, perOp, buyCap);
+    public CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                                 Long dailyLimit) {
+        return requireDatabase().updateListing(listingId, priceBuy, priceSell, perOp, buyCap, dailyLimit);
     }
 
     public CompletableFuture<Boolean> restockListing(UUID listingId, int quantity) {
@@ -264,11 +271,32 @@ public final class EconomyManager {
         return requireDatabase().buyItem(listingId, buyerUuid, buyerUsername, ops, expectedPerOp, expectedPriceBuy);
     }
 
+    /** Sells to a listing on today's shop day, against the seller's daily limits ({@link #adminDailyCoinCap}). */
     public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell) {
         if (ops <= 0) {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Operation count must be greater than 0"));
         }
-        return requireDatabase().sellItem(listingId, sellerUuid, sellerUsername, ops, expectedPerOp, expectedPriceSell);
+        return requireDatabase().sellItem(listingId, sellerUuid, sellerUsername, ops, expectedPerOp, expectedPriceSell,
+                shopDay(), adminDailyCoinCap(sellerUuid));
+    }
+
+    /** The shop day running now, the key daily sell limits count against. */
+    public String shopDay() {
+        return net.ledok.economy_ld.shop.ShopDay.today(config.shop);
+    }
+
+    /**
+     * The most coins this player may earn per shop day from admin shops: the LuckPerms meta
+     * {@code economy_ld.shop_daily_sell_coins} when set, else {@code shop.adminSellDailyCoins}; 0 = no cap.
+     */
+    public long adminDailyCoinCap(UUID player) {
+        Integer meta = net.ledok.economy_ld.util.PermissionHelper.metaInt(player, "economy_ld.shop_daily_sell_coins");
+        return meta != null ? Math.max(0, meta) : config.shop.adminSellDailyCoins;
+    }
+
+    /** What the player has sold to shops today (items per listing, coins from admin shops). */
+    public CompletableFuture<EconomyDatabase.DailySales> getDailySales(UUID player) {
+        return requireDatabase().getDailySales(player, shopDay());
     }
 
     public CompletableFuture<Boolean> placeAuction(

@@ -39,6 +39,15 @@ public final class Coins {
         STARTED, NO_SPACE
     }
 
+    /** What these coins are worth together. */
+    public static long valueOf(Map<CoinItem, Long> coins) {
+        long total = 0L;
+        for (Map.Entry<CoinItem, Long> entry : coins.entrySet()) {
+            total += entry.getKey().value() * entry.getValue();
+        }
+        return total;
+    }
+
     /** The fewest coins worth exactly {@code amount}, highest value first; counts may exceed a stack. */
     public static Map<CoinItem, Long> breakdown(long amount) {
         Map<CoinItem, Long> coins = new LinkedHashMap<>();
@@ -207,7 +216,16 @@ public final class Coins {
      */
     public static WithdrawResult withdraw(ServerPlayer player, long amount,
                                           BiConsumer<Boolean, Throwable> onDone) {
-        Map<CoinItem, Long> coins = breakdown(amount);
+        return withdraw(player, breakdown(amount), onDone);
+    }
+
+    /**
+     * Debits what these exact coins are worth and hands them out (the inventory's purse picks coins by hand).
+     * Same rules as {@link #withdraw(ServerPlayer, long, BiConsumer)}.
+     */
+    public static WithdrawResult withdraw(ServerPlayer player, Map<CoinItem, Long> coins,
+                                          BiConsumer<Boolean, Throwable> onDone) {
+        long amount = valueOf(coins);
         if (!fits(player.getInventory(), coins)) {
             return WithdrawResult.NO_SPACE;
         }

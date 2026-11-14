@@ -10,7 +10,9 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public record ShopListingsSyncS2CPacket(
@@ -19,7 +21,12 @@ public record ShopListingsSyncS2CPacket(
         boolean ownerOrOperator,
         String ownerLabel,
         long openerBalance,
-        List<ShopListing> listings
+        List<ShopListing> listings,
+        /** What the opener sold to each listing today (listings missing here: nothing). */
+        Map<UUID, Long> soldToday,
+        /** Coins the opener earned from admin shops today, and their daily cap (0 = none). */
+        long adminCoinsToday,
+        long adminCoinsCap
 ) implements CustomPacketPayload {
     public static final Type<ShopListingsSyncS2CPacket> TYPE = new Type<>(
             ResourceLocation.fromNamespaceAndPath(EconomyLdMod.MOD_ID, "shop_listings_sync")
@@ -54,7 +61,15 @@ public record ShopListingsSyncS2CPacket(
             buf.writeInt(listing.perOp());
             writeNullableLong(buf, listing.buyCap());
             writeNullableLong(buf, listing.stock());
+            writeNullableLong(buf, listing.dailyLimit());
         }
+        buf.writeVarInt(payload.soldToday.size());
+        payload.soldToday.forEach((id, items) -> {
+            buf.writeUUID(id);
+            buf.writeVarLong(items);
+        });
+        buf.writeVarLong(payload.adminCoinsToday);
+        buf.writeVarLong(payload.adminCoinsCap);
     }
 
     private static ShopListingsSyncS2CPacket read(RegistryFriendlyByteBuf buf) {
@@ -75,9 +90,18 @@ public record ShopListingsSyncS2CPacket(
             int perOp = buf.readInt();
             Long buyCap = readNullableLong(buf);
             Long stock = readNullableLong(buf);
-            listings.add(new ShopListing(id, packetShopId, stack, priceBuy, priceSell, perOp, buyCap, stock));
+            Long dailyLimit = readNullableLong(buf);
+            listings.add(new ShopListing(id, packetShopId, stack, priceBuy, priceSell, perOp, buyCap, stock, dailyLimit));
         }
-        return new ShopListingsSyncS2CPacket(shopId, adminShop, ownerOrOperator, ownerLabel, openerBalance, listings);
+        int soldCount = buf.readVarInt();
+        Map<UUID, Long> soldToday = new HashMap<>();
+        for (int i = 0; i < soldCount; i++) {
+            soldToday.put(buf.readUUID(), buf.readVarLong());
+        }
+        long adminCoinsToday = buf.readVarLong();
+        long adminCoinsCap = buf.readVarLong();
+        return new ShopListingsSyncS2CPacket(shopId, adminShop, ownerOrOperator, ownerLabel, openerBalance, listings,
+                soldToday, adminCoinsToday, adminCoinsCap);
     }
 
     private static void writeNullableLong(RegistryFriendlyByteBuf buf, Long value) {

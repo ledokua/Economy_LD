@@ -33,6 +33,7 @@ public class EconomyLdModClient implements ClientModInitializer {
         ShopNetworking.registerClientReceivers();
         AuctionNetworking.registerClientReceivers();
         EcoToasts.register(); // notice receiver + the HUD toast overlay shared by every screen
+        InventoryPurse.register(); // the money bag button + withdraw panel in the survival inventory
         // Toast close buttons: overlays take no input, so clicks are checked before any screen handles them.
         ScreenEvents.AFTER_INIT.register((client, screen, width, height) ->
                 ScreenMouseEvents.allowMouseClick(screen).register((s, mouseX, mouseY, button) ->

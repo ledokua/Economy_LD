@@ -183,7 +183,8 @@ public final class ShopNetworking {
                 reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.no_price");
                 return;
             }
-            EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()))
+            EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()),
+                    normalizeCap(payload.dailyLimit()))
                     .whenComplete((ignored, error) -> context.server().execute(() -> {
                         if (error != null) {
                             failed(context.player(), error, "Failed to add a listing to shop " + menu.getShopId());
@@ -214,7 +215,8 @@ public final class ShopNetworking {
                             return;
                         }
                         listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing ->
-                                EconomyManager.getInstance().updateListing(listing.id(), buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()))
+                                EconomyManager.getInstance().updateListing(listing.id(), buy, sell, normalizePerOp(payload.perOp()),
+                                        normalizeCap(payload.buyCap()), normalizeCap(payload.dailyLimit()))
                                         .whenComplete((ignored, err2) -> context.server().execute(() -> {
                                             if (err2 != null) {
                                                 failed(context.player(), err2, "Failed to update shop listing " + listing.id());
@@ -312,7 +314,8 @@ public final class ShopNetworking {
 
     public static void registerClientReceivers() {
         ClientPlayNetworking.registerGlobalReceiver(ShopListingsSyncS2CPacket.TYPE, (payload, context) ->
-                ShopClientState.setListings(payload.shopId(), payload.adminShop(), payload.ownerOrOperator(), payload.ownerLabel(), payload.openerBalance(), payload.listings()));
+                ShopClientState.setListings(payload.shopId(), payload.adminShop(), payload.ownerOrOperator(), payload.ownerLabel(), payload.openerBalance(), payload.listings(),
+                        payload.soldToday(), payload.adminCoinsToday(), payload.adminCoinsCap()));
     }
 
     public static void sendListingsSync(ServerPlayer player, ShopListingsSyncS2CPacket payload) {
@@ -336,9 +339,22 @@ public final class ShopNetworking {
 
         CompletableFuture<List<net.ledok.economy_ld.shop.ShopListing>> listingsFuture = manager.getListings(shopId);
         CompletableFuture<Long> balanceFuture = manager.getBalance(player.getUUID(), player.getName().getString());
+        var salesFuture = manager.getDailySales(player.getUUID())
+                .exceptionally(e -> net.ledok.economy_ld.db.EconomyDatabase.DailySales.NONE);
+        long coinCap = adminShop ? manager.adminDailyCoinCap(player.getUUID()) : 0L;
         ownerLabelFuture.thenCombine(listingsFuture, OwnerAndListings::new)
-                .thenCombine(balanceFuture, (pair, balance) ->
-                        new ShopListingsSyncS2CPacket(shopId, adminShop, ownerOrOperator, pair.ownerLabel(), balance, pair.listings()))
+                .thenCombine(balanceFuture, (pair, balance) -> new OwnerListingsBalance(pair, balance))
+                .thenCombine(salesFuture, (olb, sales) -> {
+                    java.util.Map<UUID, Long> sold = new java.util.HashMap<>();
+                    for (ShopListing l : olb.pair().listings()) {
+                        long n = sales.items(l.id());
+                        if (n > 0) {
+                            sold.put(l.id(), n);
+                        }
+                    }
+                    return new ShopListingsSyncS2CPacket(shopId, adminShop, ownerOrOperator, olb.pair().ownerLabel(),
+                            olb.balance(), olb.pair().listings(), sold, adminShop ? sales.adminCoins() : 0L, coinCap);
+                })
                 .whenComplete((payload, error) -> player.server.execute(() -> {
                     if (error != null) {
                         return;
@@ -350,7 +366,13 @@ public final class ShopNetworking {
     private record OwnerAndListings(String ownerLabel, List<net.ledok.economy_ld.shop.ShopListing> listings) {
     }
 
+    private record OwnerListingsBalance(OwnerAndListings pair, long balance) {
+    }
+
     private record ListingsAndBalance(List<ShopListing> listings, long balance) {
+    }
+
+    private record ListingsAndSales(List<ShopListing> listings, net.ledok.economy_ld.db.EconomyDatabase.DailySales sales) {
     }
 
     /**
@@ -393,22 +415,35 @@ public final class ShopNetworking {
      * never read or revealed, so a player shop that fails every other check "can't pay".
      */
     private static void explainSellFailure(ServerPlayer player, ShopBrowseScreenHandler menu, ShopListing listing, int perOp, long items, long dropped) {
-        EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) -> player.server.execute(() -> {
+        EconomyManager manager = EconomyManager.getInstance();
+        long coinCap = manager.adminDailyCoinCap(player.getUUID());
+        manager.getListings(menu.getShopId())
+                .thenCombine(manager.getDailySales(player.getUUID()), ListingsAndSales::new)
+                .whenComplete((snapshot, error) -> player.server.execute(() -> {
             if (error != null) {
                 failed(player, error, "Failed to explain a failed sale on listing " + listing.id());
                 EcoNotices.droppedItems(player, dropped);
                 return;
             }
             Component item = EcoNotices.item(listing.itemStack());
-            ShopListing fresh = findListing(listings, listing.id());
+            ShopListing fresh = findListing(snapshot.listings(), listing.id());
+            long sold = fresh == null ? 0L : snapshot.sales().items(fresh.id());
+            long total = fresh == null || fresh.priceSell() == null ? 0L : fresh.priceSell() * (items / Math.max(1, perOp));
             if (fresh == null) {
                 reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_gone");
             } else if (fresh.priceSell() == null || Math.max(1, fresh.perOp()) != perOp || !fresh.priceSell().equals(listing.priceSell())) {
                 reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.listing_changed", item);
-            } else if (menu.isAdminShop()
-                    ? fresh.buyCap() == null || fresh.buyCap() < items
-                    : fresh.stock() != null && fresh.buyCap() != null && fresh.stock() + items > fresh.buyCap()) {
+            } else if (menu.isAdminShop() && (fresh.dailyLimit() == null || fresh.dailyLimit() <= 0)) {
+                reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.not_buying", item);
+            } else if (!menu.isAdminShop() && fresh.stock() != null && fresh.buyCap() != null
+                    && fresh.stock() + items > fresh.buyCap()) {
                 reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.shop_full", item);
+            } else if (fresh.dailyLimit() != null && fresh.dailyLimit() > 0 && sold + items > fresh.dailyLimit()) {
+                reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.daily_limit",
+                        EcoNotices.count(Math.max(0L, fresh.dailyLimit() - sold)), item);
+            } else if (menu.isAdminShop() && coinCap > 0 && snapshot.sales().adminCoins() + total > coinCap) {
+                reject(player, Severity.WARNING, "economy_ld.screen.shop.toast.daily_coins",
+                        EcoNotices.money(Math.max(0L, coinCap - snapshot.sales().adminCoins())));
             } else if (!menu.isAdminShop()) {
                 reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.shop_no_funds");
             } else {

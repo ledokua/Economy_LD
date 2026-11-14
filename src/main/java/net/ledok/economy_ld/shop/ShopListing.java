@@ -12,6 +12,8 @@ public record ShopListing(
         Long priceSell,
         int perOp,
         Long buyCap,
-        Long stock
+        Long stock,
+        /** Items one player may sell to this listing per shop day; null = no daily limit. */
+        Long dailyLimit
 ) {
 }

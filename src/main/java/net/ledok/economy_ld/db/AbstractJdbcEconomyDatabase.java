@@ -75,6 +75,32 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         """);
                 ensureColumnExists(conn, "shop_listings", "per_op", "INT NOT NULL DEFAULT 1");
                 ensureColumnExists(conn, "shop_listings", "buy_cap", "BIGINT");
+                if (!columnExists(conn, "shop_listings", "daily_limit")) {
+                    ensureColumnExists(conn, "shop_listings", "daily_limit", "BIGINT");
+                    // Admin shops used to spend a one-off buy cap down; what is left of it becomes each
+                    // player's daily limit (once, when the column arrives). Player shops keep their cap.
+                    int migrated = statement.executeUpdate("""
+                            UPDATE shop_listings SET daily_limit = buy_cap
+                            WHERE buy_cap IS NOT NULL AND buy_cap > 0
+                              AND shop_id IN (SELECT id FROM shops WHERE is_admin = 1)
+                            """);
+                    if (migrated > 0) {
+                        net.ledok.economy_ld.EconomyLdMod.LOGGER.info(
+                                "Admin shop buy caps became per-player daily sell limits on {} listings", migrated);
+                    }
+                }
+                statement.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS shop_daily_sales (
+                            player_uuid VARCHAR(36) NOT NULL,
+                            listing_id  VARCHAR(36) NOT NULL,
+                            day         VARCHAR(10) NOT NULL,
+                            admin       TINYINT(1) NOT NULL,
+                            items       BIGINT NOT NULL,
+                            coins       BIGINT NOT NULL,
+                            PRIMARY KEY (player_uuid, listing_id, day)
+                        )
+                        """);
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_daily_sales_day ON shop_daily_sales (day)");
                 statement.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS auctions (
                             id            VARCHAR(36) PRIMARY KEY,
@@ -480,12 +506,13 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap) {
+    public CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                              Long dailyLimit) {
         return CompletableFuture.runAsync(() -> {
             try (Connection conn = connection();
                  PreparedStatement ps = conn.prepareStatement("""
-                         INSERT INTO shop_listings (id, shop_id, item_nbt, price_buy, price_sell, per_op, buy_cap, stock)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                         INSERT INTO shop_listings (id, shop_id, item_nbt, price_buy, price_sell, per_op, buy_cap, stock, daily_limit)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                          """)) {
                 boolean adminShop = isAdminShop(conn, shopId);
                 ps.setString(1, UUID.randomUUID().toString());
@@ -511,6 +538,11 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     ps.setNull(8, java.sql.Types.BIGINT);
                 } else {
                     ps.setLong(8, 0L);
+                }
+                if (dailyLimit == null) {
+                    ps.setNull(9, java.sql.Types.BIGINT);
+                } else {
+                    ps.setLong(9, dailyLimit);
                 }
                 ps.executeUpdate();
             } catch (SQLException e) {
@@ -543,7 +575,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     int perOp = rs.getInt("per_op");
                     Long buyCap = rs.getObject("buy_cap") == null ? null : rs.getLong("buy_cap");
                     Long stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
-                    listings.add(new ShopListing(id, shopId, stack, priceBuy, priceSell, perOp, buyCap, stock));
+                    Long dailyLimit = rs.getObject("daily_limit") == null ? null : rs.getLong("daily_limit");
+                    listings.add(new ShopListing(id, shopId, stack, priceBuy, priceSell, perOp, buyCap, stock, dailyLimit));
                 }
                 return listings;
             }
@@ -598,12 +631,13 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap) {
+    public CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                                 Long dailyLimit) {
         return CompletableFuture.runAsync(() -> {
             try (Connection conn = connection();
                  PreparedStatement ps = conn.prepareStatement("""
                          UPDATE shop_listings
-                         SET price_buy = ?, price_sell = ?, per_op = ?, buy_cap = ?
+                         SET price_buy = ?, price_sell = ?, per_op = ?, buy_cap = ?, daily_limit = ?
                          WHERE id = ?
                          """)) {
                 if (priceBuy == null) {
@@ -622,7 +656,12 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 } else {
                     ps.setLong(4, buyCap);
                 }
-                ps.setString(5, listingId.toString());
+                if (dailyLimit == null) {
+                    ps.setNull(5, java.sql.Types.BIGINT);
+                } else {
+                    ps.setLong(5, dailyLimit);
+                }
+                ps.setString(6, listingId.toString());
                 ps.executeUpdate();
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to update listing " + listingId, e);
@@ -745,7 +784,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
-    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell) {
+    public CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp,
+                                               long expectedPriceSell, String day, long adminDailyCoinCap) {
         return CompletableFuture.supplyAsync(() -> {
             int normalizedOps = Math.max(1, ops);
             try (Connection conn = connection()) {
@@ -757,7 +797,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     int perOp;
                     Long stock;
                     Long buyCap;
-                    try (PreparedStatement q = conn.prepareStatement("SELECT price_sell, per_op, stock, buy_cap FROM shop_listings WHERE id = ?")) {
+                    Long dailyLimit;
+                    try (PreparedStatement q = conn.prepareStatement("SELECT price_sell, per_op, stock, buy_cap, daily_limit FROM shop_listings WHERE id = ?")) {
                         q.setString(1, listingId.toString());
                         try (ResultSet rs = q.executeQuery()) {
                             if (!rs.next()) {
@@ -772,6 +813,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             perOp = Math.max(1, rs.getInt("per_op"));
                             stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
                             buyCap = rs.getObject("buy_cap") == null ? null : rs.getLong("buy_cap");
+                            dailyLimit = rs.getObject("daily_limit") == null ? null : rs.getLong("daily_limit");
                         }
                     }
                     // Abort if the owner edited the deal between the seller's sync and this sale
@@ -784,11 +826,22 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     long total = priceSell * normalizedOps;
                     boolean adminShop = isAdminShopForListing(conn, listingId);
                     if (adminShop) {
-                        if (buyCap == null || buyCap < items) {
+                        // An admin shop buys only up to each player's daily limit; without one it buys nothing.
+                        if (dailyLimit == null || dailyLimit <= 0) {
                             conn.rollback();
                             return false;
                         }
                     } else if (stock != null && buyCap != null && stock + items > buyCap) {
+                        conn.rollback();
+                        return false;
+                    }
+                    if (dailyLimit != null && dailyLimit > 0
+                            && soldToday(conn, sellerUuid, listingId, day) + items > dailyLimit) {
+                        conn.rollback();
+                        return false;
+                    }
+                    if (adminShop && adminDailyCoinCap > 0
+                            && adminCoinsToday(conn, sellerUuid, day) + total > adminDailyCoinCap) {
                         conn.rollback();
                         return false;
                     }
@@ -818,13 +871,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         credit.setString(2, sellerUuid.toString());
                         credit.executeUpdate();
                     }
-                    if (adminShop) {
-                        try (PreparedStatement decCap = conn.prepareStatement("UPDATE shop_listings SET buy_cap = buy_cap - ? WHERE id = ?")) {
-                            decCap.setLong(1, items);
-                            decCap.setString(2, listingId.toString());
-                            decCap.executeUpdate();
-                        }
-                    } else if (stock != null) {
+                    recordDailySale(conn, sellerUuid, listingId, day, adminShop, items, total);
+                    if (!adminShop && stock != null) {
                         try (PreparedStatement inc = conn.prepareStatement("UPDATE shop_listings SET stock = stock + ? WHERE id = ?")) {
                             inc.setLong(1, items);
                             inc.setString(2, listingId.toString());
@@ -1705,6 +1753,85 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 return rs.next() && rs.getBoolean("is_admin");
             }
         }
+    }
+
+    // ---------------------------------------------------------------- daily sell limits
+
+    private static long soldToday(Connection conn, UUID player, UUID listingId, String day) throws SQLException {
+        try (PreparedStatement q = conn.prepareStatement(
+                "SELECT items FROM shop_daily_sales WHERE player_uuid = ? AND listing_id = ? AND day = ?")) {
+            q.setString(1, player.toString());
+            q.setString(2, listingId.toString());
+            q.setString(3, day);
+            try (ResultSet rs = q.executeQuery()) {
+                return rs.next() ? rs.getLong("items") : 0L;
+            }
+        }
+    }
+
+    private static long adminCoinsToday(Connection conn, UUID player, String day) throws SQLException {
+        try (PreparedStatement q = conn.prepareStatement(
+                "SELECT COALESCE(SUM(coins), 0) AS total FROM shop_daily_sales WHERE player_uuid = ? AND day = ? AND admin = 1")) {
+            q.setString(1, player.toString());
+            q.setString(2, day);
+            try (ResultSet rs = q.executeQuery()) {
+                return rs.next() ? rs.getLong("total") : 0L;
+            }
+        }
+    }
+
+    private static void recordDailySale(Connection conn, UUID player, UUID listingId, String day, boolean admin,
+                                        long items, long coins) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO shop_daily_sales (player_uuid, listing_id, day, admin, items, coins)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(player_uuid, listing_id, day) DO UPDATE SET
+                    items = items + excluded.items,
+                    coins = coins + excluded.coins
+                """)) {
+            ps.setString(1, player.toString());
+            ps.setString(2, listingId.toString());
+            ps.setString(3, day);
+            ps.setBoolean(4, admin);
+            ps.setLong(5, items);
+            ps.setLong(6, coins);
+            ps.executeUpdate();
+        }
+    }
+
+    @Override
+    public CompletableFuture<DailySales> getDailySales(UUID player, String day) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                java.util.Map<UUID, Long> items = new java.util.HashMap<>();
+                try (PreparedStatement q = conn.prepareStatement(
+                        "SELECT listing_id, items FROM shop_daily_sales WHERE player_uuid = ? AND day = ?")) {
+                    q.setString(1, player.toString());
+                    q.setString(2, day);
+                    try (ResultSet rs = q.executeQuery()) {
+                        while (rs.next()) {
+                            items.put(UUID.fromString(rs.getString("listing_id")), rs.getLong("items"));
+                        }
+                    }
+                }
+                return new DailySales(items, adminCoinsToday(conn, player, day));
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to read the daily sales of " + player, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Integer> pruneDailySales(String beforeDay) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection();
+                 PreparedStatement ps = conn.prepareStatement("DELETE FROM shop_daily_sales WHERE day < ?")) {
+                ps.setString(1, beforeDay);
+                return ps.executeUpdate();
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to prune daily shop sales", e);
+            }
+        }, executor);
     }
 
     private void ensureColumnExists(Connection conn, String tableName, String columnName, String definition) throws SQLException {

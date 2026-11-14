@@ -5,6 +5,7 @@ public final class EconomyConfig {
     public Currency currency = new Currency();
     public Auction auction = new Auction();
     public Mail mail = new Mail();
+    public Shop shop = new Shop();
 
     public void sanitize() {
         if (sqlite == null) {
@@ -19,10 +20,14 @@ public final class EconomyConfig {
         if (mail == null) {
             mail = new Mail();
         }
+        if (shop == null) {
+            shop = new Shop();
+        }
         sqlite.sanitize();
         currency.sanitize();
         auction.sanitize();
         mail.sanitize();
+        shop.sanitize();
     }
 
     /** Mail: rewards, auction results, payments and staff messages, read in Eden_LD's Mail tab. */
@@ -39,6 +44,33 @@ public final class EconomyConfig {
             maxItems = Math.max(1, Math.min(36, maxItems));
             maxExpiryDays = Math.max(1, Math.min(365, maxExpiryDays));
             systemExpiryDays = Math.max(1, Math.min(365, systemExpiryDays));
+        }
+    }
+
+    /** Shop selling: the day behind per-player daily sell limits, and the anti-farm cap on admin shops. */
+    public static final class Shop {
+        /** When the shop day starts ("HH:mm"), in {@link #dailyResetZone}: daily sell limits reset then. */
+        public String dailyResetTime = "05:00";
+        /** The time zone of {@link #dailyResetTime} (an IANA id such as "Europe/Kyiv"). */
+        public String dailyResetZone = "Europe/Kyiv";
+        /**
+         * The most coins one player may earn per shop day by selling to admin shops, across all of them
+         * (0 = no cap). The LuckPerms meta {@code economy_ld.shop_daily_sell_coins} replaces it per group or player.
+         */
+        public long adminSellDailyCoins = 0;
+
+        private void sanitize() {
+            try {
+                java.time.LocalTime.parse(dailyResetTime);
+            } catch (Exception e) {
+                dailyResetTime = "05:00";
+            }
+            try {
+                java.time.ZoneId.of(dailyResetZone);
+            } catch (Exception e) {
+                dailyResetZone = "Europe/Kyiv";
+            }
+            adminSellDailyCoins = Math.max(0L, adminSellDailyCoins);
         }
     }
 

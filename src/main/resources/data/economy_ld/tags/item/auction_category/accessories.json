@@ -1,0 +1,25 @@
+{
+  "replace": false,
+  "values": [
+    {
+      "id": "#trinkets:hand/ring",
+      "required": false
+    },
+    {
+      "id": "#trinkets:offhand/ring",
+      "required": false
+    },
+    {
+      "id": "#trinkets:chest/necklace",
+      "required": false
+    },
+    {
+      "id": "#jewelry:rings",
+      "required": false
+    },
+    {
+      "id": "#jewelry:necklaces",
+      "required": false
+    }
+  ]
+}

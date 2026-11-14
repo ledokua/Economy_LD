@@ -61,7 +61,7 @@ import java.util.stream.Collectors;
 public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
     private static final UUID ZERO_UUID = new UUID(0L, 0L);
     private static final float ROW_H = 52, ROW_GAP = 4, HEADER_H = 50, FOOTER_H = 46, SEARCH_H = 30, COL_H = 18;
-    private static final EcoLayout LAYOUT = new EcoLayout(780, 460, 740, 300);
+    private static final EcoLayout LAYOUT = new EcoLayout(780, 460, 740, 330);
 
     // Shop accent is purple; buy is green, remove is red.
     private static final WidgetStyle BTN_PURPLE = flatButton(0xFF9A77E8, 0xFFAA8AF0, 0xFFC4AFFF);
@@ -101,7 +101,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         return net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(listing.itemStack().getItem()).toString();
     }
 
-    private TextNode ownerLabel, countLabel, balanceLabel;
+    private TextNode titleLabel, ownerLabel, countLabel, balanceLabel;
     private Button newListingButton;
     private @Nullable VirtualList<ShopListing> rowList;
 
@@ -156,7 +156,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         header.item(icon);
 
         Flex title = Flex.column().gap(2);
-        title.item(TextNode.of(I18n.get("economy_ld.screen.shop.title")).color(t.ink()));
+        titleLabel = title.item(TextNode.of("").color(t.ink()));
         Flex sub = Flex.row().gap(6).alignItems(Align.CENTER);
         sub.item(TextNode.of(I18n.get("economy_ld.screen.shop.tag.player_shop")).color(purple(t)).scale(0.75f));
         ownerLabel = sub.item(TextNode.of("").color(t.inkMid()).scale(0.75f));
@@ -220,6 +220,10 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         boolean adminShop = ShopClientState.isAdminShop(shopId);
         boolean canManage = ShopClientState.canManage(shopId);
         String owner = adminShop ? I18n.get("economy_ld.screen.shop.owner.server") : ShopClientState.ownerLabel(shopId);
+        boolean ownerKnown = !owner.equals(I18n.get("economy_ld.screen.shop.owner.unknown"));
+        titleLabel.text(adminShop ? I18n.get("economy_ld.screen.shop.title.server")
+                : ownerKnown ? I18n.get("economy_ld.screen.shop.title", owner)
+                : I18n.get("economy_ld.screen.shop.title.unknown"));
 
         ownerLabel.text(I18n.get("economy_ld.screen.shop.owner_prefix", owner));
         countLabel.text(searchQuery.isBlank() && activeCat == ItemCategory.ALL
@@ -236,6 +240,13 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         if (all.isEmpty()) {
             buildEmpty(t, canManage);
             return;
+        }
+
+        long[] adminCoins = ShopClientState.adminCoins(shopId);
+        if (adminShop && adminCoins[1] > 0) {
+            contentArea.item(TextNode.of(Component.translatable("economy_ld.screen.shop.daily_coins",
+                    CoinText.amount(adminCoins[0]), CoinText.amount(adminCoins[1])))
+                    .color(adminCoins[0] >= adminCoins[1] ? t.danger() : t.inkMid()).scale(0.8f));
         }
 
         int priceW = 80, stockW = 90;
@@ -305,7 +316,13 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
                 listing.itemStack().getHoverName().getString(), listing.itemStack().getItem().toString()));
 
         row.item(priceCell(t, listing.priceBuy(), listing.perOp(), buyColor(t), priceW));
-        row.item(priceCell(t, listing.priceSell(), listing.perOp(), sellColor(t), priceW));
+        Flex sellCell = row.item(priceCell(t, listing.priceSell(), listing.perOp(), sellColor(t), priceW));
+        if (listing.priceSell() != null && listing.dailyLimit() != null && listing.dailyLimit() > 0) {
+            long sold = ShopClientState.soldToday(listing.id());
+            sellCell.item(TextNode.of(I18n.get("economy_ld.screen.shop.today", String.format(Locale.ROOT, "%,d", sold),
+                    String.format(Locale.ROOT, "%,d", listing.dailyLimit())))
+                    .color(sold >= listing.dailyLimit() ? t.danger() : t.inkDim()).scale(0.7f));
+        }
 
         String stockText = adminShop || listing.stock() == null ? "∞" : String.format(Locale.ROOT, "%,d", listing.stock());
         row.item(cellC(stockText, stockW, adminShop ? sellColor(t) : t.ink()));
@@ -566,37 +583,42 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
                 listing.priceSell() == null ? 0 : listing.priceSell(),
                 listing.perOp(),
                 listing.buyCap() == null ? 0 : listing.buyCap(),
+                listing.dailyLimit() == null ? 0 : listing.dailyLimit(),
                 I18n.get("economy_ld.screen.shop.edit.in_stock",
                         listing.stock() == null ? "∞" : "x" + listing.stock()),
                 null,
-                (buy, sell, perOp, buyCap) -> ClientPlayNetworking.send(new UpdateListingC2SPacket(
+                (buy, sell, perOp, buyCap, dailyLimit) -> ClientPlayNetworking.send(new UpdateListingC2SPacket(
                         listing.id(), buy > 0 ? buy : null, sell > 0 ? sell : null,
-                        (int) Math.min(Integer.MAX_VALUE, perOp), buyCap > 0 ? buyCap : null)));
+                        (int) Math.min(Integer.MAX_VALUE, perOp), buyCap > 0 ? buyCap : null,
+                        dailyLimit > 0 ? dailyLimit : null)));
     }
 
     private void openPriceDialog(ItemStack selectedStack) {
         var mc = Minecraft.getInstance();
         openListingForm(canvas.theme(), selectedStack,
                 I18n.get("economy_ld.screen.shop.dialog.new_listing"),
-                0, 0, 1, 256,
+                0, 0, 1, 256, ShopClientState.isAdminShop(activeShopId()) ? 64 : 0,
                 I18n.get("economy_ld.screen.shop.price.zero_stock"),
                 this::openItemPicker,
-                (buy, sell, perOp, buyCap) -> {
+                (buy, sell, perOp, buyCap, dailyLimit) -> {
                     if (mc.level == null) return;
                     // The picker merges inventory slots, so the count can exceed 99, which the item codec refuses to save.
                     if (!(selectedStack.copyWithCount(1).saveOptional(mc.level.registryAccess()) instanceof CompoundTag itemNbt)) return;
                     ClientPlayNetworking.send(new AddListingC2SPacket(activeShopId(), itemNbt,
                             buy > 0 ? buy : null, sell > 0 ? sell : null,
-                            (int) Math.min(Integer.MAX_VALUE, perOp), buyCap > 0 ? buyCap : null));
+                            (int) Math.min(Integer.MAX_VALUE, perOp), buyCap > 0 ? buyCap : null,
+                            dailyLimit > 0 ? dailyLimit : null));
                 });
     }
 
-    private interface ListingSubmit { void submit(long buy, long sell, long perOp, long buyCap); }
+    private interface ListingSubmit { void submit(long buy, long sell, long perOp, long buyCap, long dailyLimit); }
 
     private void openListingForm(Theme t, ItemStack stack, String title, long buy0, long sell0,
-                                 long perOp0, long buyCap0, String cardLine2,
+                                 long perOp0, long buyCap0, long dailyLimit0, String cardLine2,
                                  Runnable onBack, ListingSubmit onConfirm) {
         Modal[] modal = new Modal[1];
+        // Admin shops have no stock, so no buy cap: the per-player daily limit is what bounds their buying.
+        boolean adminShop = ShopClientState.isAdminShop(activeShopId());
 
         Flex panel = dialogPanel(t, 480);
         Flex head = Flex.row().gap(6).alignItems(Align.CENTER);
@@ -618,21 +640,31 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         TextNode previewLine1 = TextNode.of("").color(buyColor(t)).scale(0.8f);
         TextNode previewLine2 = TextNode.of("").color(sellColor(t)).scale(0.8f);
         TextNode errorText = TextNode.of("").color(t.danger()).scale(0.8f);
-        FieldUi[] fields = new FieldUi[4];
+        // 0 buy, 1 sell, 2 per-op, 3 daily limit, 4 buy cap (player shops only).
+        FieldUi[] fields = new FieldUi[5];
+        java.util.function.ToLongFunction<Integer> value = i -> fields[i] == null ? 0L : fields[i].input().value();
         Runnable refreshPreview = () -> {
-            long buy = fields[0].input().value(), sell = fields[1].input().value();
-            long perOp = fields[2].input().value(), buyCap = fields[3].input().value();
+            long buy = value.applyAsLong(0), sell = value.applyAsLong(1);
+            long perOp = value.applyAsLong(2), dailyLimit = value.applyAsLong(3), buyCap = value.applyAsLong(4);
             boolean valid = buy > 0 || sell > 0;
             applyFieldStyle(t, fields[0], buy > 0 ? FieldStyle.ACTIVE : FieldStyle.INVALID);
             applyFieldStyle(t, fields[1], sell > 0 ? FieldStyle.ACTIVE : FieldStyle.INVALID);
             applyFieldStyle(t, fields[2], FieldStyle.ACTIVE);
             applyFieldStyle(t, fields[3], sell > 0 ? FieldStyle.ACTIVE : FieldStyle.DIMMED);
+            if (fields[4] != null) applyFieldStyle(t, fields[4], sell > 0 ? FieldStyle.ACTIVE : FieldStyle.DIMMED);
             previewLine1.text(buy > 0 ? Component.translatable("economy_ld.screen.shop.preview.buy", perOp,
                     CoinText.amount(buy)) : Component.empty());
-            previewLine2.text(sell > 0 ? Component.translatable("economy_ld.screen.shop.preview.sell", perOp,
-                    CoinText.amount(sell)).append(buyCap > 0
-                            ? Component.translatable("economy_ld.screen.shop.preview.up_to", buyCap) : Component.empty())
-                    : Component.empty());
+            Component sellLine = Component.empty();
+            if (sell > 0) {
+                sellLine = Component.translatable("economy_ld.screen.shop.preview.sell", perOp, CoinText.amount(sell))
+                        .append(!adminShop && buyCap > 0
+                                ? Component.translatable("economy_ld.screen.shop.preview.up_to", buyCap) : Component.empty())
+                        .append(dailyLimit > 0
+                                ? Component.translatable("economy_ld.screen.shop.preview.per_day", dailyLimit)
+                                : adminShop ? Component.translatable("economy_ld.screen.shop.preview.not_buying")
+                                : Component.empty());
+            }
+            previewLine2.text(sellLine);
             errorText.text(valid ? "" : I18n.get("economy_ld.screen.shop.err.set_price"));
         };
 
@@ -647,10 +679,19 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         row2.sizing(Sizing.fill(), Sizing.content());
         fields[2] = dialogField(t, row2, I18n.get("economy_ld.screen.shop.field.per_op"),
                 I18n.get("economy_ld.screen.shop.field.per_op_hint"), perOp0, 1, Component.literal("x"), refreshPreview);
-        fields[3] = dialogField(t, row2, I18n.get("economy_ld.screen.shop.field.buy_cap"),
-                I18n.get("economy_ld.screen.shop.field.buy_cap_hint"), buyCap0, 0,
-                Component.translatable("economy_ld.screen.shop.field.suffix_max"), refreshPreview);
+        fields[3] = dialogField(t, row2, I18n.get("economy_ld.screen.shop.field.daily_limit"),
+                I18n.get(adminShop ? "economy_ld.screen.shop.field.daily_limit_hint_admin"
+                        : "economy_ld.screen.shop.field.daily_limit_hint"), dailyLimit0, 0,
+                Component.translatable("economy_ld.screen.shop.field.suffix_per_day"), refreshPreview);
         panel.item(row2);
+        if (!adminShop) {
+            Flex row3 = Flex.row().gap(12);
+            row3.sizing(Sizing.fill(), Sizing.content());
+            fields[4] = dialogField(t, row3, I18n.get("economy_ld.screen.shop.field.buy_cap"),
+                    I18n.get("economy_ld.screen.shop.field.buy_cap_hint"), buyCap0, 0,
+                    Component.translatable("economy_ld.screen.shop.field.suffix_max"), refreshPreview);
+            panel.item(row3);
+        }
 
         Flex summary = Flex.column().gap(4).padding(Insets.of(8)).backgroundFill(t.rowB(), t.hairline(), 1);
         summary.sizing(Sizing.fill(), Sizing.content());
@@ -669,8 +710,10 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
                 errorText.text(I18n.get("economy_ld.screen.shop.err.set_price"));
                 return;
             }
-            long perOp = fields[2].input().value(), buyCap = fields[3].input().value();
-            onConfirm.submit(buy, sell, perOp, buyCap);
+            long perOp = value.applyAsLong(2), dailyLimit = value.applyAsLong(3);
+            // An admin shop keeps whatever cap it had (unused); a player shop sends its field.
+            long buyCap = fields[4] != null ? value.applyAsLong(4) : buyCap0;
+            onConfirm.submit(buy, sell, perOp, buyCap, dailyLimit);
             modal[0].close();
         });
         confirm.size(108, 24).style(BTN_PURPLE);

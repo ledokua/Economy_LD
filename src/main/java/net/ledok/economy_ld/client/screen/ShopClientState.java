@@ -18,6 +18,10 @@ public final class ShopClientState {
     private static final Map<UUID, Boolean> ADMIN_BY_SHOP = new ConcurrentHashMap<>();
     private static final Map<UUID, String> OWNER_LABEL_BY_SHOP = new ConcurrentHashMap<>();
     private static final Map<UUID, Long> OPEN_BALANCE_BY_SHOP = new ConcurrentHashMap<>();
+    /** What the opener sold today, per listing id (every shop's listings in one map). */
+    private static final Map<UUID, Long> SOLD_TODAY = new ConcurrentHashMap<>();
+    /** Per shop: the opener's admin-shop coins earned today and their daily cap (0 = none). */
+    private static final Map<UUID, long[]> ADMIN_COINS_BY_SHOP = new ConcurrentHashMap<>();
     private static final AtomicReference<UUID> LAST_SHOP_ID = new AtomicReference<>(new UUID(0L, 0L));
     private static final AtomicInteger SYNC_VERSION = new AtomicInteger(0);
 
@@ -31,11 +35,19 @@ public final class ShopClientState {
         ADMIN_BY_SHOP.clear();
         OWNER_LABEL_BY_SHOP.clear();
         OPEN_BALANCE_BY_SHOP.clear();
+        SOLD_TODAY.clear();
+        ADMIN_COINS_BY_SHOP.clear();
         LAST_SHOP_ID.set(new UUID(0L, 0L));
         SYNC_VERSION.set(0);
     }
 
-    public static void setListings(UUID shopId, boolean adminShop, boolean ownerOrOperator, String ownerLabel, long openerBalance, List<ShopListing> listings) {
+    public static void setListings(UUID shopId, boolean adminShop, boolean ownerOrOperator, String ownerLabel, long openerBalance, List<ShopListing> listings,
+                                   Map<UUID, Long> soldToday, long adminCoinsToday, long adminCoinsCap) {
+        for (ShopListing listing : listings) {
+            SOLD_TODAY.remove(listing.id());
+        }
+        SOLD_TODAY.putAll(soldToday);
+        ADMIN_COINS_BY_SHOP.put(shopId, new long[]{adminCoinsToday, adminCoinsCap});
         LISTINGS_BY_SHOP.put(shopId, new ArrayList<>(listings));
         OWNER_BY_SHOP.put(shopId, ownerOrOperator);
         ADMIN_BY_SHOP.put(shopId, adminShop);
@@ -43,6 +55,16 @@ public final class ShopClientState {
         OPEN_BALANCE_BY_SHOP.put(shopId, openerBalance);
         LAST_SHOP_ID.set(shopId);
         SYNC_VERSION.incrementAndGet();
+    }
+
+    /** Items the opener sold to this listing today. */
+    public static long soldToday(UUID listingId) {
+        return SOLD_TODAY.getOrDefault(listingId, 0L);
+    }
+
+    /** {coins earned from admin shops today, the daily cap (0 = none)} for the opener of this shop. */
+    public static long[] adminCoins(UUID shopId) {
+        return ADMIN_COINS_BY_SHOP.getOrDefault(shopId, new long[]{0L, 0L});
     }
 
     public static int getSyncVersion() {

@@ -47,6 +47,12 @@ needs a README pass too.
     armor or the off-hand.
   - Shops: a second player can't break your shop; staff can, and the stock lands in your inventory, or in
     a *Shop removed* mail when you're offline; TNT and a creeper next to a shop leave it standing.
+  - 1.0.4 daily sell limits: an admin listing with a limit of 64 takes 64 per player and then refuses
+    ("DAILY LIMIT REACHED"), "Today: n / 64" counts up, the count resets at 05:00 Kyiv; a listing without a
+    limit says NOT BUYING; `shop.adminSellDailyCoins` and the LuckPerms meta cap the total; a player shop's
+    limit works on top of its buy cap; migrated admin caps show up as daily limits; shop titles name the owner.
+  - 1.0.5 purse: dev-tested 2026-11-14 (opens, picks, exact coins paid out, balance refreshes, recipe book).
+    Still to see on the server: with Eden's and Codex's buttons above the inventory, and with Trinkets' slots.
   - Screens at GUI scale 3 and 4 on 1920×1080 (1.0.2: the whole shop / auction house scales down, sidebar,
     balance and every column still visible), at GUI scale 1 on a large monitor (centered panel, not
     stretched); the coin glyph wherever `LC` used to be; a long auction list scrolls

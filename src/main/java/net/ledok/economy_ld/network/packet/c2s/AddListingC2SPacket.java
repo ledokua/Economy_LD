@@ -15,7 +15,9 @@ public record AddListingC2SPacket(
         Long priceBuy,
         Long priceSell,
         int perOp,
-        Long buyCap
+        Long buyCap,
+        /** Items one player may sell to the listing per shop day; null = no daily limit. */
+        Long dailyLimit
 ) implements CustomPacketPayload {
     public static final Type<AddListingC2SPacket> TYPE = new Type<>(
             ResourceLocation.fromNamespaceAndPath(EconomyLdMod.MOD_ID, "add_listing")
@@ -37,6 +39,7 @@ public record AddListingC2SPacket(
         writeNullableLong(buf, payload.priceSell);
         buf.writeInt(payload.perOp);
         writeNullableLong(buf, payload.buyCap);
+        writeNullableLong(buf, payload.dailyLimit);
     }
 
     private static AddListingC2SPacket read(RegistryFriendlyByteBuf buf) {
@@ -46,7 +49,8 @@ public record AddListingC2SPacket(
         Long priceSell = readNullableLong(buf);
         int perOp = buf.readInt();
         Long buyCap = readNullableLong(buf);
-        return new AddListingC2SPacket(shopId, itemNbt, priceBuy, priceSell, perOp, buyCap);
+        Long dailyLimit = readNullableLong(buf);
+        return new AddListingC2SPacket(shopId, itemNbt, priceBuy, priceSell, perOp, buyCap, dailyLimit);
     }
 
     private static void writeNullableLong(RegistryFriendlyByteBuf buf, Long value) {

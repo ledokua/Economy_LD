@@ -1,0 +1,17 @@
+{
+  "replace": false,
+  "values": [
+    {
+      "id": "#trinkets:relic/trinket",
+      "required": false
+    },
+    {
+      "id": "#loot_n_explore:relics",
+      "required": false
+    },
+    {
+      "id": "#relics_rpgs:all",
+      "required": false
+    }
+  ]
+}

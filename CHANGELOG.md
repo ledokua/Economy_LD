@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.0.5 — the inventory purse
+
+- **A purse in the survival inventory**, like Numismatic Overhaul's: a money bag button at the inventory's top right
+  opens a panel beside it with your balance and a row per coin (bronze, silver, gold, emerald). ▲ / ▼ pick how many
+  of each coin (Shift: 10; the mouse wheel works too); clicking a coin takes as many as you can afford, up to a
+  stack, and right-clicking clears it. **Withdraw** pays out exactly the coins you picked.
+- The panel follows the inventory when the recipe book opens and is drawn over everything; in a window too narrow
+  for it beside the inventory it overlaps the inventory's right edge. Its balance refreshes after every coin deposit
+  or withdrawal, from the purse or anywhere else.
+- For other mods: `Coins.withdraw(player, Map<CoinItem, Long>, …)` and `CoinNetworking.withdrawCoins` pay out exact
+  coins; `CoinNetworking.sendBalance(player)` refreshes a player's purse.
+
+## 1.0.4 — daily sell limits; the shop title names its owner
+
+- **Fix: every shop was titled "LeDok's Wares".** The title now names the owner ("Mushroom's Wares" /
+  «Товари Mushroom»); admin shops read "Server Wares" / «Товари сервера».
+- **Daily sell limits per player.** A sell listing can limit how many items each player may sell to it per
+  shop day; the listing shows "Today: 12 / 64". The shop day starts at 05:00 Kyiv by default
+  (`shop.dailyResetTime`, `shop.dailyResetZone`). Counts live in the database (`shop_daily_sales`, pruned after a
+  week), so restarts change nothing.
+- **Admin shops buy up to the daily limit, renewed every day**, instead of a one-off buy cap that was spent down
+  and never refilled. A listing without a daily limit buys nothing ("NOT BUYING"). The admin-shop form drops its
+  buy cap field.
+- **Optional anti-farm cap** on coins one player earns per day from all admin shops: `shop.adminSellDailyCoins`
+  (0 = off), raised per group with the LuckPerms meta `economy_ld.shop_daily_sell_coins` (Prime).
+- **Migration:** on first start, what was left of each admin sell listing's buy cap becomes its daily limit.
+- Player shops keep their buy cap and the owner's wallet; the daily limit is an optional extra per listing.
+- Clear toasts when a sale is refused for a limit: how many more you may sell today, or how many coins.
+
+## 1.0.3 — tag-driven browse categories; Spells, Accessories and Relics
+
+- **Three new categories** in the shop and auction house sidebars: **Spells** (spell scrolls and spell books),
+  **Accessories** (rings and necklaces) and **Relics** (trinket relics).
+- **Categories are item tags now**: `economy_ld:auction_category/<name>`, one per category, so a datapack can
+  extend them without a rebuild. Default tags ship with the entries above, plus Potions_LD's healing potions
+  (`potions_ld:healing_potion_1`–`6`, which aren't potion items) under **Potions**. The old item-class checks
+  still apply when no tag holds an item.
+- **Each item sits in one category**, the first in sidebar order that takes it (Spells, Accessories and Relics
+  come before Weapons and Armor, so a relic sword is a relic). Enchanted stays a filter across the others.
+- The panels' minimum height grew (shop 330, auction house 360) so the twelve category buttons fit; smaller
+  windows draw the whole screen a little smaller, as before.
+
 ## 1.0.2 — full-size screens at any GUI scale; wallet bar in Eden_LD
 
 - **Nothing is hidden at GUI scale 3 or 4.** The shop and the auction house used to switch to a compact layout

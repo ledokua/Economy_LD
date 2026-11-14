@@ -76,7 +76,8 @@ public interface EconomyDatabase {
     /** Deletes a shop and its listings in one transaction; returns the listings as they were, stock included. */
     CompletableFuture<List<ShopListing>> deleteShop(UUID shopId);
 
-    CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap);
+    CompletableFuture<Void> addListing(UUID shopId, ItemStack item, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                       Long dailyLimit);
 
     CompletableFuture<List<ShopListing>> getListings(UUID shopId);
 
@@ -88,7 +89,8 @@ public interface EconomyDatabase {
      */
     CompletableFuture<Optional<ShopListing>> removeListingReturningStock(UUID shopId, UUID listingId);
 
-    CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap);
+    CompletableFuture<Void> updateListing(UUID listingId, Long priceBuy, Long priceSell, int perOp, Long buyCap,
+                                          Long dailyLimit);
 
     CompletableFuture<Boolean> restockListing(UUID listingId, int quantity);
 
@@ -100,7 +102,26 @@ public interface EconomyDatabase {
     CompletableFuture<Boolean> buyItem(UUID listingId, UUID buyerUuid, String buyerUsername, int ops, int expectedPerOp, long expectedPriceBuy);
 
     /** Sells {@code ops} operations into a listing; same expected-value guard as {@link #buyItem}. */
-    CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp, long expectedPriceSell);
+    /**
+     * Sells to a listing in one transaction. {@code day} is the shop day ({@code ShopDay}); the listing's per-player
+     * daily limit and, for admin shops, {@code adminDailyCoinCap} (0 = none) are checked and counted against it.
+     */
+    CompletableFuture<Boolean> sellItem(UUID listingId, UUID sellerUuid, String sellerUsername, int ops, int expectedPerOp,
+                                        long expectedPriceSell, String day, long adminDailyCoinCap);
+
+    /** What a player has sold to shops on a shop day: items per listing, and coins earned from admin shops. */
+    record DailySales(java.util.Map<UUID, Long> itemsByListing, long adminCoins) {
+        public static final DailySales NONE = new DailySales(java.util.Map.of(), 0L);
+
+        public long items(UUID listingId) {
+            return itemsByListing.getOrDefault(listingId, 0L);
+        }
+    }
+
+    CompletableFuture<DailySales> getDailySales(UUID player, String day);
+
+    /** Deletes daily sales of shop days before {@code beforeDay}; returns how many rows went. */
+    CompletableFuture<Integer> pruneDailySales(String beforeDay);
 
     CompletableFuture<Boolean> placeAuction(
             UUID sellerUuid,

@@ -16,6 +16,7 @@
   "license": "MIT",
   "icon": "assets/economy_ld/icon.png",
   "environment": "*",
+  "accessWidener": "economy_ld.accesswidener",
   "entrypoints": {
     "client": [
       "net.ledok.economy_ld.client.EconomyLdModClient"

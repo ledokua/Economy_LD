@@ -7,11 +7,11 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.2. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.5. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default), unclaimed items and coins included; see [Mail](#mail).
 
-Version 1.0.2 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
+Version 1.0.5 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
 
 ## Contents
@@ -106,6 +106,7 @@ the stack's picture grows with it: one coin up to 16, two up to 32, three up to 
 | Sneak + right-click with coins or a bag | Every coin and bag you carry is deposited — hotbar, inventory and off-hand |
 | `/withdraw <amount>` | Takes the amount from your wallet and pays it out in the fewest coins: 12,345 LC is 1 gold, 23 silver and 45 bronze |
 | The wallet bar in [Eden_LD](../Eden_LD)'s Mail tab | Shows your balance; **Withdraw** an amount as coins, or **Deposit all** you carry |
+| The **purse** in the survival inventory | The money bag at the inventory's top right opens a panel beside it: your balance and one row per coin. ▲ / ▼ pick how many of each (Shift: 10, or the mouse wheel over a row); clicking a coin takes as many as you can afford (up to a stack), right-clicking clears it. **Withdraw** pays out exactly those coins |
 | `/deposit` | Same as sneak + right-click, without holding anything |
 
 A withdrawal is refused before anything is taken when the coins would not fit in your 36 main inventory
@@ -136,15 +137,15 @@ owner sees the management buttons. Operators get **no** override on a player sho
 not its owner is online — buys credit their wallet and sells debit it around the clock.
 
 A listing is one item with an optional buy price, an optional sell price, an *items per operation* count
-and an optional buy cap. Stock is real: the owner must move items into the listing with **RESTOCK**, buying
+an optional buy cap and an optional **daily limit** per player. Stock is real: the owner must move items into the listing with **RESTOCK**, buying
 drains it, selling into the shop refills it, and the money moves between the buyer's and the owner's
 wallets with nothing taken in between.
 
 | Action | Who | What happens |
 |---|---|---|
 | Place the block | Anyone holding it | The placer becomes the owner. A block placed with no player owner (`/setblock`, a structure) is claimed by the first player who right-clicks it |
-| **+ NEW LISTING** | Owner | Pick an item out of your inventory, set prices, per-op and buy cap. The listing starts at **0 stock** |
-| **EDIT** | Owner | Rewrites both prices, per-op and the buy cap. Stock is untouched |
+| **+ NEW LISTING** | Owner | Pick an item out of your inventory, set prices, per-op, buy cap and daily limit. The listing starts at **0 stock** |
+| **EDIT** | Owner | Rewrites both prices, per-op, the buy cap and the daily limit. Stock is untouched |
 | **RESTOCK** | Owner | Moves items from your inventory into the listing's stock. `+16 / +32 / +64 / +128` chips and `ALL` |
 | **REMOVE** | Owner | Deletes the listing and hands the remaining stock back to you |
 | **BUY** | Anyone else | One operation, or eight with shift. You pay `buy price × operations` and receive `per-op × operations` items; the owner's wallet is credited |
@@ -154,8 +155,15 @@ wallets with nothing taken in between.
 Prices are per operation, not per item: a listing at 10 LC with per-op 16 sells sixteen items for 10 LC.
 A price of 0 turns that direction off; a buy cap of 0 means no cap on a player shop. Setting both prices to
 0 is refused. Every click is all or nothing — a shift-click for eight operations that the stock, your
-balance, the owner's wallet or the buy cap cannot cover in full is refused outright rather than filled
-partly.
+balance, the owner's wallet, the buy cap or your daily limit cannot cover in full is refused outright rather
+than filled partly.
+
+**Daily sell limits.** A sell listing's *daily limit* is how many of the item each player may sell to it per
+**shop day** (0 = no limit on a player shop). The shop day starts at `shop.dailyResetTime` in
+`shop.dailyResetZone` — 05:00 Kyiv by default, with the daily restart — and the listing shows the opener's
+count under its sell price ("Today: 12 / 64"). Counts are stored per player in the database, so a restart or a
+relog changes nothing; a player shop's buy cap and the owner's wallet still apply on top. Each shop's title
+names its owner ("Mushroom's Wares"; admin shops read "Server Wares").
 
 Listings match items **exactly, components included**. A renamed, enchanted or damaged copy of the listed
 item cannot be restocked into it, cannot be sold into it, and is not counted in the restock dialog.
@@ -189,15 +197,23 @@ created — a faucet and a sink, with no tax or budget setting of its own.
 | Stock | Real, starts at 0, restocked by hand | Infinite, shown as `∞`; the RESTOCK button is hidden |
 | Buy money goes | To the owner's wallet | Nowhere — removed from the economy |
 | Sell money comes from | The owner's wallet | Nothing — created |
-| How much it will buy | Until `stock + items` passes the buy cap (no cap = unlimited) | Until the **buy cap runs out** — it is spent down and never refills |
+| How much it will buy | Until `stock + items` passes the buy cap (no cap = unlimited), and up to each player's daily limit when one is set | Up to each player's **daily limit** per listing, renewed every shop day — no limit means it buys nothing — and up to the global `shop.adminSellDailyCoins` per player |
 | Drops when broken | Itself | Nothing, deliberately — a staff-placed block should not be pocketed and re-placed with someone else's listings inside it |
 
 Admin mode is a per-session switch: `/eco adminmode` toggles it on and off — "Admin mode: ON — you can now
 manage admin shops." / "OFF — back to buyer view." — and it is **cleared every time you disconnect**.
 Without it an operator opening an admin shop just gets the buyer's view with no explanation.
 
-Give an admin shop's sell listings a real buy cap. A cap of 0 means "no cap" everywhere in the interface,
-but an admin shop with no cap buys **nothing** and answers every sale with "SHOP IS FULL".
+Give an admin shop's sell listings a daily limit: one without buys **nothing** and answers every sale with
+"NOT BUYING" (the form says so in its preview). Admin shops have no buy cap field — they hold no stock.
+On top of the per-listing limits, `shop.adminSellDailyCoins` caps the coins one player may earn per shop day
+from all admin shops together (0 = no cap); the LuckPerms meta `economy_ld.shop_daily_sell_coins` replaces it
+per group or player (`/lp group prime meta set economy_ld.shop_daily_sell_coins 20000`). When a cap is set, the
+admin shop shows the opener's total above its listings.
+
+Upgrading from 1.0.3: the buy cap of an admin shop's sell listing used to be spent down and never refill. On
+the first start of 1.0.4 what was left of each cap becomes that listing's daily limit (a cap already at 0 leaves
+the listing not buying) — review the numbers in the EDIT form.
 
 Admin shops are protected like player shops, and only staff with `economy_ld.admin.shop.break` can break
 one. Since the block never drops, a broken admin shop cannot be put back — you re-`/give` it and re-enter
@@ -310,8 +326,29 @@ hitting you — while a screen is open.
 
 **Search** is the same in both browsers: space-separated tokens that must all match. A bare word matches
 the item's name or id, `@mod` matches the namespace, `#tag` matches an item tag —
-`@minecraft #swords diamond`. The category sidebar holds All, Weapons, Tools, Armor, Blocks, Food, Potions,
-Enchanted and Miscellaneous.
+`@minecraft #swords diamond`.
+
+The **category sidebar** holds All, Spells, Accessories, Relics, Weapons, Tools, Armor, Potions, Food, Blocks,
+Enchanted and Miscellaneous. Every category but All and Miscellaneous has an item tag,
+`economy_ld:auction_category/<name>` (`spells`, `accessories`, `relics`, `weapons`, `tools`, `armor`,
+`potions`, `food`, `blocks`, `enchanted`), so a datapack can add items to one without a rebuild. An item sits in
+exactly one category: the first, in sidebar order, whose tag holds it; failing that, the first whose built-in
+check matches (swords, bows, crossbows, tridents and maces are weapons; diggers, fishing rods, shears and flint
+and steel are tools; armor, elytra and shields are armor; potion items are potions; anything with a food
+component is food; block items are blocks); failing that, Miscellaneous. Spells, Accessories and Relics come
+first, so a relic sword is a relic. **Enchanted** is a filter across the rest: every enchanted item, enchanted
+book, and whatever its tag holds — an enchanted sword shows under both Weapons and Enchanted.
+
+| Default tag | Holds (each entry optional, so a missing mod is skipped) |
+|---|---|
+| `spells` | `spell_engine:spell_scroll`, `spell_engine:spell_book` |
+| `accessories` | `#trinkets:hand/ring`, `#trinkets:offhand/ring`, `#trinkets:chest/necklace`, `#jewelry:rings`, `#jewelry:necklaces` |
+| `relics` | `#trinkets:relic/trinket`, `#loot_n_explore:relics`, `#relics_rpgs:all` |
+| `potions` | `potions_ld:healing_potion_1` … `healing_potion_6` |
+| the others | empty — the built-in checks above do the work |
+
+To add items, put `data/economy_ld/tags/item/auction_category/<name>.json` with `"replace": false` in a
+datapack and `/reload`; players see the change the next time they open the screen.
 
 The bid field in the auction house is seeded with `current bid + 1` when you select a row, and **BID sends
 immediately with no confirmation** — only BUY NOW asks first. Small windows and high GUI scales never hide
@@ -428,6 +465,9 @@ on the next load.
 | `mail.maxItems` | `12` | Item slots a staff mail (Eden_LD's Moderation window) may carry, 1–36 so it can always be claimed |
 | `mail.maxExpiryDays` | `30` | The longest a staff mail may stay before it's deleted |
 | `mail.systemExpiryDays` | `7` | How long automatic mail (rewards, auction results, payments) stays |
+| `shop.dailyResetTime` | `"05:00"` | When the shop day starts; daily sell limits reset then. An unreadable time falls back to the default |
+| `shop.dailyResetZone` | `"Europe/Kyiv"` | Time zone of the reset time (an IANA id) |
+| `shop.adminSellDailyCoins` | `0` | Most coins one player may earn per shop day selling to admin shops, all together. 0 = no cap. The LuckPerms meta `economy_ld.shop_daily_sell_coins` replaces it per group or player (read while they're online) |
 
 Percentages use integer division, so they round down to nothing on small amounts: at the default 5% fee,
 anything listed under 20 LC is listed free.
@@ -528,8 +568,8 @@ An honest list of the sharp edges in this version:
   fine for a normal server, worth knowing before a very large one.
 - **Auction, bid, buyout and cancel actions are not tied to an open screen**, so `accessMode` only
   controls who can *open* the auction house, not who can act on it.
-- Server-visible branding lives in the language file: the shop screen is titled "LeDok's Wares". A resource
-  pack that overrides the language file changes it; `currency.name` changes nothing.
+- `currency.name` changes nothing; screen wording, such as a shop's "<owner>'s Wares" title, lives in the
+  language file.
 
 ## What it does not do
 

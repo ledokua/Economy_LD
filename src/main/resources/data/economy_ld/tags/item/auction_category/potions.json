@@ -1,0 +1,29 @@
+{
+  "replace": false,
+  "values": [
+    {
+      "id": "potions_ld:healing_potion_1",
+      "required": false
+    },
+    {
+      "id": "potions_ld:healing_potion_2",
+      "required": false
+    },
+    {
+      "id": "potions_ld:healing_potion_3",
+      "required": false
+    },
+    {
+      "id": "potions_ld:healing_potion_4",
+      "required": false
+    },
+    {
+      "id": "potions_ld:healing_potion_5",
+      "required": false
+    },
+    {
+      "id": "potions_ld:healing_potion_6",
+      "required": false
+    }
+  ]
+}
