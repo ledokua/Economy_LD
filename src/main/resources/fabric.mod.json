@@ -23,6 +23,9 @@
     ],
     "main": [
       "net.ledok.economy_ld.EconomyLdMod"
+    ],
+    "emi": [
+      "net.ledok.economy_ld.client.compat.EconomyEmiPlugin"
     ]
   },
   "depends": {

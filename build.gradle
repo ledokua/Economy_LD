@@ -50,10 +50,15 @@ repositories {
     // FTB Quests / FTB Library (optional integration, compile-only)
     maven { url 'https://maven.ftb.dev/releases' }
     maven { url 'https://maven.architectury.dev/' }
+    // EMI (optional: its item list makes room for the inventory purse, compile-only)
+    maven { url 'https://maven.terraformersmc.com/releases/'; content { includeGroup "dev.emi" } }
 }
 
 dependencies {
     // To change the versions see the gradle.properties file
+    modCompileOnly("dev.emi:emi-fabric:1.1.24+1.21.1:api") { transitive = false }
+    // The full EMI in dev runs only, to see the purse and EMI's item list side by side.
+    modLocalRuntime("dev.emi:emi-fabric:1.1.24+1.21.1") { transitive = false }
     minecraft "com.mojang:minecraft:${project.minecraft_version}"
     mappings loom.officialMojangMappings()
     modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"

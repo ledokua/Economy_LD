@@ -7,11 +7,11 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.5. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.6. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default), unclaimed items and coins included; see [Mail](#mail).
 
-Version 1.0.5 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
+Version 1.0.6 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
 
 ## Contents
@@ -106,7 +106,7 @@ the stack's picture grows with it: one coin up to 16, two up to 32, three up to 
 | Sneak + right-click with coins or a bag | Every coin and bag you carry is deposited — hotbar, inventory and off-hand |
 | `/withdraw <amount>` | Takes the amount from your wallet and pays it out in the fewest coins: 12,345 LC is 1 gold, 23 silver and 45 bronze |
 | The wallet bar in [Eden_LD](../Eden_LD)'s Mail tab | Shows your balance; **Withdraw** an amount as coins, or **Deposit all** you carry |
-| The **purse** in the survival inventory | The money bag at the inventory's top right opens a panel beside it: your balance and one row per coin. ▲ / ▼ pick how many of each (Shift: 10, or the mouse wheel over a row); clicking a coin takes as many as you can afford (up to a stack), right-clicking clears it. **Withdraw** pays out exactly those coins |
+| The **purse** in the survival inventory | The money bag at the inventory's top right opens a panel beside it: your balance and one row per coin. ▲ / ▼ pick how many of each (Shift: 10, or the mouse wheel over a row); clicking a coin takes as many as you can afford (up to a stack), right-clicking clears it. **Withdraw** pays out exactly those coins. With EMI installed, EMI's item list makes room for the open panel |
 | `/deposit` | Same as sneak + right-click, without holding anything |
 
 A withdrawal is refused before anything is taken when the coins would not fit in your 36 main inventory

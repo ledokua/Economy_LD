@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.6 — EMI makes room for the purse
+
+- **EMI's item list keeps out of the open purse.** With EMI installed, opening the purse reflows EMI's list into the
+  full-height strip beside the panel; closing it gives the space back. Optional: loaded only when EMI is present
+  (`emi` entrypoint, compile-only against EMI 1.1.24's API).
+
 ## 1.0.5 — the inventory purse
 
 - **A purse in the survival inventory**, like Numismatic Overhaul's: a money bag button at the inventory's top right

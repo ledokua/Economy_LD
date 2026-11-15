@@ -84,6 +84,24 @@ public final class InventoryPurse {
         });
     }
 
+    private static int panelX(InventoryScreen screen) {
+        int x = screen.leftPos + screen.imageWidth + 2;
+        return x + W > screen.width - 2 ? Math.max(2, screen.width - W - 2) : x;
+    }
+
+    /**
+     * The area EMI's item list must leave free for the open panel, as {x, y, width, height} in screen pixels, or null
+     * while it is closed (or the server has no purse); see {@code compat.EconomyEmiPlugin}. It is the panel's whole
+     * column, top to bottom of the screen, not just the panel: EMI shrinks its list along the area's longer side, so a
+     * full-height column keeps the list's full height beside the panel instead of squeezing it into the strip above.
+     */
+    public static int[] emiExclusion(InventoryScreen screen) {
+        if (!open || !ClientPlayNetworking.canSend(PurseC2SPacket.TYPE)) {
+            return null;
+        }
+        return new int[]{panelX(screen), 0, W, screen.height};
+    }
+
     private static void requestBalance() {
         ClientPlayNetworking.send(new PurseC2SPacket(PurseC2SPacket.Action.BALANCE, List.of()));
     }
@@ -207,11 +225,7 @@ public final class InventoryPurse {
 
         /** Right of the inventory; a window too narrow for that gets it over the inventory's right edge. */
         void place() {
-            int x = screen.leftPos + screen.imageWidth + 2;
-            if (x + W > screen.width - 2) {
-                x = Math.max(2, screen.width - W - 2);
-            }
-            setPosition(x, screen.topPos + 4);
+            setPosition(panelX(screen), screen.topPos + 4);
         }
 
         void draw(GuiGraphics g, int mouseX, int mouseY) {
