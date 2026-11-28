@@ -5,6 +5,7 @@ import net.ledok.economy_ld.network.packet.c2s.AddListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.BuyItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RestockListingC2SPacket;
+import net.ledok.economy_ld.network.packet.c2s.TakeStockC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.SellItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.UpdateListingC2SPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
@@ -250,7 +251,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         }
 
         int priceW = 80, stockW = 90;
-        int actionsW = canManage ? (adminShop ? 112 : 176) : 106;
+        int actionsW = canManage ? (adminShop ? 112 : 232) : 106;
         // Column header gets a right inset matching the scrollbar lane, so it lines up with the rows.
         Flex colH = contentArea.item(Flex.row().gap(8).padding(Insets.of(4, 15, 4, 4)).alignItems(Align.CENTER)
                 .backgroundFill(t.surfaceAlt()));
@@ -336,6 +337,13 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
             row.item(Button.of(50, I18n.get("economy_ld.screen.shop.btn.edit"), () -> openEditDialog(listing)).size(50, 20));
             if (!adminShop) {
                 row.item(Button.of(60, I18n.get("economy_ld.screen.shop.btn.restock"), () -> openRestockDialog(listing)).size(60, 20));
+                // An older server (before 1.0.7) has no TAKE: no button, rather than a click that does nothing.
+                if (ClientPlayNetworking.canSend(TakeStockC2SPacket.TYPE)) {
+                    Button take = Button.of(52, I18n.get("economy_ld.screen.shop.btn.take"), () -> openTakeDialog(listing));
+                    take.size(52, 20).enabled(listing.stock() != null && listing.stock() > 0);
+                    take.tooltip(Component.translatable("economy_ld.screen.shop.btn.take_tip"));
+                    row.item(take);
+                }
             }
             Button remove = Button.of(56, I18n.get("economy_ld.screen.shop.btn.remove"), () -> openRemoveConfirmDialog(listing));
             remove.size(56, 20).style(BTN_DANGER);
@@ -573,6 +581,93 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         canvas.focus(qtyInput);
     }
 
+
+    /**
+     * TAKE: moves stock back into the owner's inventory — what the shop bought from players, or leftover stock — while
+     * the listing, its prices and limits stay. At most what the stock holds and the inventory has room for.
+     */
+    private void openTakeDialog(ShopListing listing) {
+        Theme t = canvas.theme();
+        var mc = Minecraft.getInstance();
+        long stock = listing.stock() == null ? 0 : listing.stock();
+        long space = 0;
+        if (mc.player != null) {
+            int maxStack = Math.max(1, listing.itemStack().getMaxStackSize());
+            for (ItemStack s : mc.player.getInventory().items) {
+                if (s.isEmpty()) space += maxStack;
+                else if (ItemStack.isSameItemSameComponents(s, listing.itemStack())) space += Math.max(0, maxStack - s.getCount());
+            }
+        }
+        long maxTake = Math.min(stock, space);
+        long initialQty = Math.min(64, maxTake);
+        Modal[] modal = new Modal[1];
+
+        Flex panel = dialogPanel(t, 460);
+        Flex head = Flex.column().gap(3);
+        head.item(TextNode.of(I18n.get("economy_ld.screen.shop.take.title")).color(t.ink()));
+        head.item(TextNode.of(I18n.get("economy_ld.screen.shop.take.subtitle")).color(t.inkDim()).scale(0.75f));
+        panel.item(head);
+
+        Flex card = itemCard(t, listing.itemStack().copyWithCount(1), listing.itemStack().getHoverName().getString(),
+                I18n.get("economy_ld.screen.shop.restock.current_stock", String.valueOf(stock)));
+        card.spacer();
+        Flex room = Flex.column().gap(2).alignItems(Align.END);
+        room.item(TextNode.of(I18n.get("economy_ld.screen.shop.take.room")).color(t.inkDim()).scale(0.7f));
+        room.item(TextNode.of(String.valueOf(space)).color(space < stock ? t.warning() : t.ink()));
+        card.item(room);
+        panel.item(card);
+
+        Flex fh = Flex.row().alignItems(Align.CENTER);
+        fh.sizing(Sizing.fill(), Sizing.content());
+        fh.item(TextNode.of(I18n.get("economy_ld.screen.shop.take.from_stock")).color(t.inkMid()).scale(0.8f));
+        fh.spacer();
+        fh.item(TextNode.of(I18n.get("economy_ld.screen.shop.take.note")).color(t.inkDim()).scale(0.7f));
+        panel.item(fh);
+
+        Button takeBtn = Button.of(120, I18n.get("economy_ld.screen.shop.take.confirm", initialQty), null);
+        takeBtn.size(120, 24).style(BTN_PURPLE);
+        takeBtn.enabled(maxTake > 0);
+        Flex inputRow = Flex.row().gap(6).alignItems(Align.CENTER);
+        inputRow.sizing(Sizing.fill(), Sizing.content());
+        NumberField qtyInput = new NumberField(200, initialQty, null).range(0, maxTake).step(16);
+        qtyInput.maxLength(8);
+        // Same contract as the restock dialog: valid values arrive through onValue, invalid edits disable the button.
+        Runnable syncTake = () -> {
+            long q = qtyInput.value();
+            takeBtn.label(Component.literal(I18n.get("economy_ld.screen.shop.take.confirm", q)));
+            takeBtn.enabled(!qtyInput.invalid() && q > 0);
+        };
+        qtyInput.onValue(q -> syncTake.run());
+        qtyInput.onChange(v -> { if (qtyInput.invalid()) syncTake.run(); });
+        qtyInput.sizing(Sizing.expand(), Sizing.content());
+        inputRow.item(qtyInput);
+        panel.item(inputRow);
+
+        Flex chips = Flex.row().gap(6);
+        chips.sizing(Sizing.fill(), Sizing.content());
+        for (int n : new int[] { 16, 32, 64, 128 }) {
+            chips.item(Button.of(52, "+" + n, () -> qtyInput.value(qtyInput.value() + n)).size(52, 22));
+        }
+        String allLabel = I18n.get("economy_ld.screen.shop.restock.all", maxTake);
+        chips.item(Button.of(mc.font.width(allLabel) + 16, allLabel, () -> qtyInput.value(maxTake))
+                .size(mc.font.width(allLabel) + 16, 22));
+        panel.item(chips);
+
+        takeBtn.onClick(() -> {
+            long qty = qtyInput.value();
+            if (qty > 0) ClientPlayNetworking.send(new TakeStockC2SPacket(listing.id(), (int) Math.min(Integer.MAX_VALUE, qty)));
+            modal[0].close();
+        });
+        Flex actions = Flex.row().gap(6).justify(Justify.END);
+        actions.sizing(Sizing.fill(), Sizing.content());
+        actions.item(Button.of(90, I18n.get("economy_ld.screen.shop.btn.cancel"), () -> modal[0].close()).size(90, 24));
+        actions.item(takeBtn);
+        panel.item(actions);
+
+        panel.layoutIn(-1, -1);
+        modal[0] = Modal.open(canvas, panel);
+        canvas.focus(qtyInput);
+    }
 
     // ---------------------------------------------------------------- edit / new-listing form (shared shape)
 

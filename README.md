@@ -7,11 +7,11 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.6. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.7. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default), unclaimed items and coins included; see [Mail](#mail).
 
-Version 1.0.6 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
+Version 1.0.7 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
 
 ## Contents
@@ -147,6 +147,7 @@ wallets with nothing taken in between.
 | **+ NEW LISTING** | Owner | Pick an item out of your inventory, set prices, per-op, buy cap and daily limit. The listing starts at **0 stock** |
 | **EDIT** | Owner | Rewrites both prices, per-op, the buy cap and the daily limit. Stock is untouched |
 | **RESTOCK** | Owner | Moves items from your inventory into the listing's stock. `+16 / +32 / +64 / +128` chips and `ALL` |
+| **TAKE** | Owner | Moves stock back into your inventory — what the shop bought from players, or what's left — while the listing, its prices and limits stay. Up to what the stock holds and your inventory has room for |
 | **REMOVE** | Owner | Deletes the listing and hands the remaining stock back to you |
 | **BUY** | Anyone else | One operation, or eight with shift. You pay `buy price × operations` and receive `per-op × operations` items; the owner's wallet is credited |
 | **SELL** | Anyone else | Your items are taken first, then the **owner's wallet** pays you. A broke owner's shop refuses the sale |
@@ -276,8 +277,8 @@ and without BusyLib nothing is.
 
 Everything Economy_LD owes a player arrives as a **mail**, and other mods' rewards do too: players read
 and claim it in [Eden_LD](../Eden_LD)'s Mail tab (Economy_LD has no mail screen of its own). A mail has
-a kind, a sender, a title and text, any number of items, coins, and an expiry; staff can write their
-own in Eden_LD's Moderation window.
+a kind, a sender, a title and text, any number of items, coins, **extras** (other mods' attachments, such as
+Eden_LD's wardrobe unlocks — see below), and an expiry; staff can write their own in Eden_LD's Moderation window.
 
 > **Mail is permanently deleted when it expires — unclaimed items and coins alike.** Automatic mail stays
 > `mail.systemExpiryDays` (7) days, staff mail up to `mail.maxExpiryDays` (30). The clock is real-world
@@ -300,11 +301,25 @@ mails, so every mail fits an empty inventory. **Claiming** gives the items only 
 inventory (else nothing changes); coins go straight to your wallet. A claim is recorded before anything is
 handed over, so it can never pay twice.
 
+**Extras** (1.0.8) are things another mod hands out — Eden_LD mails hub themes, profile backgrounds and titles this
+way. Economy_LD only stores them; the mod that owns their type gives them. Claiming is **all or nothing**: every extra
+is checked first, and when one can't be taken now (its mod isn't installed, or it refuses — e.g. your wardrobe can't
+be saved), nothing is given and the mail stays, with the reason. Something you already own counts as claimed. Claim
+all skips such mails and takes the rest. A mail still holding claimable extras can't be deleted. An extra that can
+never be claimed (its mod was removed, or it names something deleted since) doesn't hold up the rest: claiming hands
+out the other parts and keeps it in a new *Undelivered attachments* mail, and a mail holding only such extras can be
+deleted. Extras that couldn't be handed over after a claim come back the same way, lasting `mail.maxExpiryDays`.
+
+> **Don't roll Economy_LD back below 1.0.8 once mail with extras was sent.** Older versions don't read extras: a mail
+> holding only extras looks empty and can be deleted unclaimed, and one claimed there for its items loses its extras.
+> If you must roll back, recall those mails first (`SELECT id FROM mail WHERE extras <> ''`).
+
 Items are never handed to a player who is gone. When a step waits on the database — a shop purchase, a
 refunded sale or listing, a mail claim — and the player logged out or died meanwhile, the items arrive as an
 *Undelivered items* mail instead.
 
-Storage: three tables in `economy_ld.db` — `mail` (one row per mail), `mail_items` (its items) and
+Storage: three tables in `economy_ld.db` — `mail` (one row per mail; its extras as JSON in the `extras` column,
+added on start to databases from before 1.0.8), `mail_items` (its items) and
 `mail_status` (per player: read, claimed, deleted). A mail to **all players** is stored once; players who
 join later still get it until it expires. The old `pending_deliveries` table is dropped on start.
 
@@ -606,8 +621,8 @@ packet level rather than with a clear message.
 
 ## For developers
 
-There is no registry to extend and no entrypoint to implement. Everything another mod needs is one
-singleton, one event and one formatter:
+There is no entrypoint to implement. Everything another mod needs is one singleton, a few events, the mail
+API (with its one registry, for mail extras) and one formatter:
 
 ```java
 EconomyManager eco = EconomyManager.getInstance();   // throws until Economy_LD has initialized
@@ -627,6 +642,14 @@ EconomyMail.send(MailDraft.builder(MailKind.REWARD, MailContent.translated("mymo
 EconomyMail.list(uuid); EconomyMail.claim(player, id); EconomyMail.claimAll(player); EconomyMail.recall(id);
 EconomyEvents.MAIL_CHANGED.add(player -> { … });      // someone's mail changed (null = everyone's)
 
+// Mail extras (1.0.8): attach your own things to mail and hand them out when it's claimed.
+EconomyMail.registerExtra("mymod:badge", new MailExtraHandler() {   // at mod init
+    public Component canClaim(ServerPlayer p, String data) { return canStore(p) ? null : Component.literal("…"); }
+    public Outcome claim(ServerPlayer p, String data) { return give(p, data) ? Outcome.GIVEN : Outcome.ALREADY_HAD; }
+    public Component describe(String data) { return Component.literal("Badge " + data); }
+});
+MailDraft.builder(…).extra(new MailExtra("mymod:badge", "gold")).to(uuid).build();
+
 EconomyEvents.PURCHASE.add((player, shopId, adminShop, item, count, price) -> { … });
 EconomyEvents.COINS_MOVED.add(player -> { … });      // a coin deposit or withdrawal committed
 
@@ -640,6 +663,17 @@ CurrencyFormatter.format(amount);                    // "1,250 LC", with the con
   `CompletableFuture` executed on one database thread (`economy-ld-db`); never `.join()` from the server
   thread. Hop back with `server.execute(...)` before touching players or the world. The config and
   admin-mode getters are ordinary synchronous calls.
+- **Mail extras.** `MailExtra(type, data)`: `type` is your namespaced id (≤ 64 characters), `data` anything your
+  handler understands (≤ 512). The handler runs on the server thread and must be quick (no IO): `canClaim` returns
+  null when the player can take it now — also when they already have it — else the reason they are shown;
+  `claim` runs only after every extra of the mail said yes and the claim was recorded, and returns `GIVEN`,
+  `ALREADY_HAD` or `FAILED` (Economy_LD then mails that extra back to the player as *Undelivered attachments*);
+  `describe` names it for screens and logs (`EconomyMail.describe(extra)`). Override `permanentlyRefused(data)` (any
+  thread, thread-safe state only) to say an extra can never be claimed — it then doesn't hold up the rest of its mail
+  and a mail holding only such extras can be deleted; a type nobody registered counts as such too
+  (`EconomyMail.permanentlyRefused(extra)`). Otherwise a refusal blocks the claim (`ClaimStatus.BLOCKED`,
+  `ClaimResult.message()` says why) and the mail waits. `EconomyMail.claimRefusal(player, mail)` asks ahead. `Mail.extras()`,
+  `SentMail.extras()` list them; `hasUnclaimed()` counts them.
 - `MAIL_CHANGED` fires on the server thread, at most once per player per tick, when a mail arrives or is
   read, claimed, deleted or recalled (null: a mail to everyone).
 - `PURCHASE` fires only on a shop purchase (not on sells, auctions or payments), it

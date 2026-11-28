@@ -93,6 +93,15 @@ dependencies {
     modCompileOnly("dev.ftb.mods:ftb-quests-fabric:2101.1.24") { transitive = false }
     modCompileOnly("dev.ftb.mods:ftb-library-fabric:2101.1.31") { transitive = false }
     modCompileOnly("dev.architectury:architectury-fabric:13.0.8") { transitive = false }
+
+    // Unit tests of plain code (mail extras JSON, the all-or-nothing claim decisions): no game is started.
+    testImplementation platform('org.junit:junit-bom:5.11.3')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
 }
 
 processResources {

@@ -84,6 +84,12 @@ public interface EconomyDatabase {
     CompletableFuture<Void> removeListing(UUID listingId);
 
     /**
+     * Takes {@code quantity} items out of a player shop listing's stock, in one statement: false (nothing changed)
+     * when the listing is gone, belongs to another shop, has infinite stock, or holds fewer.
+     */
+    CompletableFuture<Boolean> takeStock(UUID shopId, UUID listingId, long quantity);
+
+    /**
      * Deletes one listing of a shop and returns it as it was, stock included, in one transaction;
      * empty when the shop has no such listing (already removed).
      */

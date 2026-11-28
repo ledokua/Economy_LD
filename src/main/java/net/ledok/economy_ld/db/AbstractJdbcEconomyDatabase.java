@@ -118,6 +118,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 ensureColumnExists(conn, "auctions", "quantity", "INT NOT NULL DEFAULT 1");
                 ensureColumnExists(conn, "auctions", "buyout_price", "BIGINT");
                 MailSql.createTables(statement);
+                // 1.0.8: other mods' attachments (Eden_LD's wardrobe unlocks); mail already stored has none.
+                ensureColumnExists(conn, "mail", "extras", "TEXT NOT NULL DEFAULT ''");
                 statement.executeUpdate("""
                         CREATE TABLE IF NOT EXISTS player_auction_limits (
                             uuid         VARCHAR(36) PRIMARY KEY,
@@ -613,6 +615,25 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 }
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to remove listing " + listingId, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> takeStock(UUID shopId, UUID listingId, long quantity) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection();
+                 PreparedStatement ps = conn.prepareStatement("""
+                         UPDATE shop_listings SET stock = stock - ?
+                         WHERE id = ? AND shop_id = ? AND stock IS NOT NULL AND stock >= ?
+                         """)) {
+                ps.setLong(1, quantity);
+                ps.setString(2, listingId.toString());
+                ps.setString(3, shopId.toString());
+                ps.setLong(4, quantity);
+                return ps.executeUpdate() == 1;
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to take stock from listing " + listingId, e);
             }
         }, executor);
     }

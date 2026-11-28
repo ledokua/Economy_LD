@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.0.8 — mail extras: other mods' attachments
+
+- **Mail can carry more than items and coins.** Another mod attaches a `MailExtra(type, data)`
+  (`MailDraft.Builder.extra(...)`) and registers a `MailExtraHandler` for its type with
+  `EconomyMail.registerExtra(type, handler)`; the handler says whether the player can take it now (`canClaim`), gives
+  it (`claim`: given / already had / failed) and describes it (`describe`). Eden_LD 1.3.135 uses it to mail hub themes,
+  profile backgrounds and titles.
+- **Claiming stays all or nothing.** Every extra is checked before anything is given: when one can't be claimed now
+  (its type has no handler — that mod is missing — or the handler refuses), the mail stays unclaimed and the claim
+  answers `ClaimStatus.BLOCKED` with the reason; Claim all skips such mails (`ClaimResult.blocked`). Otherwise the
+  items, coins and extras are given together. Something the player already owns counts as claimed; an extra that
+  still can't be given after the claim was recorded (they logged out meanwhile, the handler fails) arrives as an
+  *Undelivered attachments* mail (lasting `mail.maxExpiryDays`, or the original mail's time when longer) instead of
+  being lost. A mail still holding claimable extras can't be deleted.
+- **Extras that can never be claimed** (their mod is gone, or the handler says they name something that no longer
+  exists, `MailExtraHandler.permanentlyRefused`) don't trap a mail: claiming hands out its items, coins and other
+  extras and keeps the dead ones in a new *Undelivered attachments* mail (nothing is dropped), and a mail holding only
+  such extras can be deleted by the player (Claim all leaves it alone).
+- **Database:** the `mail` table gets an `extras` column (JSON, empty for none), added on start to an existing
+  database — mail already stored is kept and has no extras.
+- **Don't roll back below 1.0.8 once extras mail was sent.** 1.0.7 doesn't read the `extras` column: a mail with only
+  extras looks empty there (players can delete it unclaimed), and one claimed under 1.0.7 for its items loses its
+  extras for good. If a rollback can't be avoided, recall those mails first (`SELECT id FROM mail WHERE extras <> ''`).
+- Old API shapes still work: `Mail`, `SentMail`, `MailDraft` and `ClaimResult` keep their earlier constructors
+  (no extras), so Duels_LD and other senders need no change.
+
+## 1.0.7 — TAKE: stock back out of a shop listing
+
+- **New TAKE button** («ЗАБРАТИ») on a player shop's listings, next to RESTOCK, for the owner. It moves stock —
+  typically what the shop bought from players — back into the owner's inventory, while the listing, its prices and
+  its limits stay. Before, the only way out was REMOVE and creating the listing again (player request #3).
+- The dialog mirrors RESTOCK: a quantity with +16 / +32 / +64 / +128 and ALL, where ALL is as much as both the
+  stock holds and the inventory has room for. The stock is decremented in one statement before the items are
+  handed over, so a sale racing the take can't hand the same items out twice.
+- Admin shops have infinite stock and no TAKE button.
+
 ## 1.0.6 — EMI makes room for the purse
 
 - **EMI's item list keeps out of the open purse.** With EMI installed, opening the purse reflows EMI's list into the

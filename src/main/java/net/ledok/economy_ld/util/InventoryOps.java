@@ -53,6 +53,20 @@ public final class InventoryOps {
         return available;
     }
 
+    /** How many of the template item the 36 main slots can still take: empty slots and matching partial stacks. */
+    public static int freeSpaceFor(ServerPlayer player, ItemStack template) {
+        int max = Math.max(1, template.getMaxStackSize());
+        long space = 0;
+        for (ItemStack stack : player.getInventory().items) {
+            if (stack.isEmpty()) {
+                space += max;
+            } else if (ItemStack.isSameItemSameComponents(stack, template)) {
+                space += Math.max(0, max - stack.getCount());
+            }
+        }
+        return (int) Math.min(Integer.MAX_VALUE, space);
+    }
+
     /** Takes up to {@code wanted} matching items from the 36 main slots; returns how many it took. */
     public static int removeMatchingItems(ServerPlayer player, ItemStack template, int wanted) {
         ItemStack normalizedTemplate = normalize(player, template);

@@ -248,6 +248,13 @@ public final class EconomyManager {
         return requireDatabase().removeListingReturningStock(shopId, listingId);
     }
 
+    public CompletableFuture<Boolean> takeStock(UUID shopId, UUID listingId, long quantity) {
+        if (quantity <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Quantity must be greater than 0"));
+        }
+        return requireDatabase().takeStock(shopId, listingId, quantity);
+    }
+
     public CompletableFuture<Void> removeListing(UUID listingId) {
         return requireDatabase().removeListing(listingId);
     }

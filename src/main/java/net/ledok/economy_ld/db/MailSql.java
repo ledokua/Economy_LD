@@ -1,9 +1,11 @@
 package net.ledok.economy_ld.db;
 
+import net.ledok.economy_ld.mail.EconomyMail;
 import net.ledok.economy_ld.mail.Mail;
 import net.ledok.economy_ld.mail.MailAttachment;
 import net.ledok.economy_ld.mail.MailContent;
 import net.ledok.economy_ld.mail.MailDraft;
+import net.ledok.economy_ld.mail.MailExtras;
 import net.ledok.economy_ld.mail.MailKind;
 import net.ledok.economy_ld.mail.MailNotifier;
 import net.ledok.economy_ld.mail.MailReasons;
@@ -30,7 +32,8 @@ import java.util.UUID;
  * are mailed inside the auction's own transaction). Times are epoch seconds.
  * <ul>
  *   <li>{@code mail}: one row per mail — kind, sender, content JSON, coins, audience
- *   ({@code players} or {@code all}), the staff log's audience note, created, expires;</li>
+ *   ({@code players} or {@code all}), the staff log's audience note, created, expires, and {@code extras}
+ *   (other mods' attachments as JSON, {@link MailExtras}; "" for none — added to older databases in 1.0.8);</li>
  *   <li>{@code mail_items}: its items (one-count NBT + count), in slot order;</li>
  *   <li>{@code mail_status}: per player — read, claimed, deleted. Written at send time for
  *   {@code players} mail; for {@code all} mail when the player first opens, claims or deletes it,
@@ -70,7 +73,8 @@ public final class MailSql {
                     audience      VARCHAR(16) NOT NULL,
                     audience_note TEXT NOT NULL DEFAULT '',
                     created_at    BIGINT NOT NULL,
-                    expires_at    BIGINT NOT NULL
+                    expires_at    BIGINT NOT NULL,
+                    extras        TEXT NOT NULL DEFAULT ''
                 )
                 """);
         statement.executeUpdate("""
@@ -110,8 +114,8 @@ public final class MailSql {
         long id;
         try (PreparedStatement ps = conn.prepareStatement("""
                 INSERT INTO mail (kind, sender_name, sender_uuid, content, lc_amount, audience, audience_note,
-                                  created_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  created_at, expires_at, extras)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """)) {
             ps.setString(1, draft.kind().name());
             ps.setString(2, draft.senderName());
@@ -126,6 +130,7 @@ public final class MailSql {
             ps.setString(7, draft.audienceNote());
             ps.setLong(8, now);
             ps.setLong(9, expires);
+            ps.setString(10, MailExtras.toJson(draft.extras()));
             ps.executeUpdate();
         }
         // Not getGeneratedKeys: newer SQLite JDBC drivers (other mods may bring theirs, e.g. Ledger)
@@ -233,8 +238,8 @@ public final class MailSql {
     }
 
     /**
-     * Marks a mail's items and coins taken and pays the coins, in the caller's transaction. Empty
-     * when the mail is gone, already claimed, or carries nothing.
+     * Marks a mail's items, coins and extras taken and pays the coins, in the caller's transaction. Empty
+     * when the mail is gone, already claimed, or carries nothing. The caller hands out the items and extras.
      */
     static Optional<Mail> claim(Connection conn, UUID player, long mailId, CoinPayer payer) throws SQLException {
         Optional<Mail> mail = get(conn, player, mailId);
@@ -249,21 +254,24 @@ public final class MailSql {
         return mail;
     }
 
-    /** Hides a mail for this player; refused while it still holds items or coins. */
+    /**
+     * Hides a mail for this player; refused while it still holds items, coins or extras that can be claimed (an extra
+     * that never can — its mod is gone, it names something deleted — doesn't keep the mail).
+     */
     static boolean delete(Connection conn, UUID player, long mailId) throws SQLException {
         Optional<Mail> mail = get(conn, player, mailId);
-        if (mail.isEmpty() || mail.get().hasUnclaimed()) {
+        if (mail.isEmpty() || mail.get().hasClaimable(EconomyMail::permanentlyRefused)) {
             return false;
         }
         upsertStatus(conn, player, mailId, "deleted_at");
         return true;
     }
 
-    /** Hides every read mail that holds nothing any more; returns how many. */
+    /** Hides every read mail that holds nothing claimable any more; returns how many. */
     static int deleteRead(Connection conn, UUID player) throws SQLException {
         int deleted = 0;
         for (Mail mail : list(conn, player)) {
-            if (mail.read() && !mail.hasUnclaimed()) {
+            if (mail.read() && !mail.hasClaimable(EconomyMail::permanentlyRefused)) {
                 upsertStatus(conn, player, mail.id(), "deleted_at");
                 deleted++;
             }
@@ -336,7 +344,7 @@ public final class MailSql {
                     result.add(new SentMail(mail.id(), mail.kind(), mail.senderName(), mail.senderUuid(),
                             mail.content(), List.of(), mail.coins(), mail.createdAt(), mail.expiresAt(),
                             "all".equals(rs.getString("audience")), rs.getString("audience_note"),
-                            rs.getInt("recipients"), rs.getInt("readers"), rs.getInt("claimers")));
+                            rs.getInt("recipients"), rs.getInt("readers"), rs.getInt("claimers"), mail.extras()));
                 }
             }
         }
@@ -345,7 +353,7 @@ public final class MailSql {
             SentMail s = result.get(i);
             result.set(i, new SentMail(s.id(), s.kind(), s.senderName(), s.senderUuid(), s.content(),
                     withItems.get(i).items(), s.coins(), s.createdAt(), s.expiresAt(), s.toAll(), s.audienceNote(),
-                    s.recipients(), s.read(), s.claimed()));
+                    s.recipients(), s.read(), s.claimed(), s.extras()));
         }
         return result;
     }
@@ -392,7 +400,8 @@ public final class MailSql {
         boolean claimed = hasColumn(rs, "claimed_at") && rs.getObject("claimed_at") != null;
         return new Mail(rs.getLong("id"), MailKind.of(rs.getString("kind")), rs.getString("sender_name"),
                 senderUuid == null ? null : UUID.fromString(senderUuid), MailContent.fromJson(rs.getString("content")),
-                items, rs.getLong("lc_amount"), rs.getLong("created_at"), rs.getLong("expires_at"), read, claimed);
+                items, rs.getLong("lc_amount"), rs.getLong("created_at"), rs.getLong("expires_at"), read, claimed,
+                hasColumn(rs, "extras") ? MailExtras.fromJson(rs.getString("extras")) : List.of());
     }
 
     private static boolean hasColumn(ResultSet rs, String column) {
@@ -430,7 +439,7 @@ public final class MailSql {
         for (Mail m : mails) {
             result.add(new Mail(m.id(), m.kind(), m.senderName(), m.senderUuid(), m.content(),
                     List.copyOf(items.getOrDefault(m.id(), List.of())), m.coins(), m.createdAt(), m.expiresAt(),
-                    m.read(), m.claimed()));
+                    m.read(), m.claimed(), m.extras()));
         }
         return result;
     }

@@ -11,6 +11,7 @@ import net.ledok.economy_ld.network.packet.c2s.BuyItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RestockListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.SellItemC2SPacket;
+import net.ledok.economy_ld.network.packet.c2s.TakeStockC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.UpdateListingC2SPacket;
 import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity;
 import net.ledok.economy_ld.network.packet.s2c.ShopListingsSyncS2CPacket;
@@ -44,6 +45,7 @@ public final class ShopNetworking {
         PayloadTypeRegistry.playC2S().register(UpdateListingC2SPacket.TYPE, UpdateListingC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(RemoveListingC2SPacket.TYPE, RemoveListingC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(RestockListingC2SPacket.TYPE, RestockListingC2SPacket.CODEC);
+        PayloadTypeRegistry.playC2S().register(TakeStockC2SPacket.TYPE, TakeStockC2SPacket.CODEC);
     }
 
     // Receiver bodies already run on the server thread; only DB future callbacks hop back with execute().
@@ -261,6 +263,54 @@ public final class ShopNetworking {
                                 Component.translatable("economy_ld.screen.shop.toast.listing_removed.title"), body);
                         EcoNotices.droppedItems(player, dropped);
                         syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                    }));
+        });
+
+        // TAKE: the owner moves stock (often what the shop bought from players) back into their inventory, keeping the
+        // listing, its prices and limits. Only what fits is taken; the stock moves first, in one statement.
+        ServerPlayNetworking.registerGlobalReceiver(TakeStockC2SPacket.TYPE, (payload, context) -> {
+            ShopBrowseScreenHandler menu = activeMenu(context.player());
+            if (!canManage(context.player(), menu) || menu.isAdminShop()) {
+                return;
+            }
+            ServerPlayer player = context.player();
+            EconomyManager.getInstance().getListings(menu.getShopId()).whenComplete((listings, error) ->
+                    context.server().execute(() -> {
+                        if (error != null) {
+                            failed(player, error, "Failed to load listings of shop " + menu.getShopId() + " to take stock");
+                            return;
+                        }
+                        ShopListing listing = findListing(listings, payload.listingId());
+                        if (listing == null || listing.stock() == null) {
+                            staleListing(player, menu, "economy_ld.screen.shop.toast.listing_gone");
+                            return;
+                        }
+                        Component item = EcoNotices.item(listing.itemStack());
+                        long quantity = Math.min(Math.max(0, payload.quantity()), listing.stock());
+                        quantity = Math.min(quantity, InventoryOps.freeSpaceFor(player, listing.itemStack()));
+                        if (quantity <= 0) {
+                            reject(player, Severity.WARNING, listing.stock() <= 0
+                                    ? "economy_ld.screen.shop.toast.take_empty" : "economy_ld.screen.shop.toast.take_no_space", item);
+                            return;
+                        }
+                        long taken = quantity;
+                        EconomyManager.getInstance().takeStock(menu.getShopId(), listing.id(), taken)
+                                .whenComplete((ok, err2) -> context.server().execute(() -> {
+                                    if (err2 != null || !Boolean.TRUE.equals(ok)) {
+                                        if (err2 != null) {
+                                            EconomyLdMod.LOGGER.warn("Failed to take stock from shop listing {}", listing.id(), err2);
+                                        }
+                                        reject(player, Severity.ERROR, "economy_ld.screen.shop.toast.take_failed");
+                                        syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                        return;
+                                    }
+                                    long dropped = InventoryOps.giveOrMail(context.server(), player.getUUID(), listing.itemStack(), taken);
+                                    playSuccess(player);
+                                    EcoNotices.toast(player, Severity.SUCCESS, "economy_ld.screen.shop.toast.taken",
+                                            EcoNotices.count(taken), item);
+                                    EcoNotices.droppedItems(player, dropped);
+                                    syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                }));
                     }));
         });
 
