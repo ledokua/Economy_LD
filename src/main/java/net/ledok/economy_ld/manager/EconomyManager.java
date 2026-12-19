@@ -2,6 +2,8 @@ package net.ledok.economy_ld.manager;
 
 import net.ledok.economy_ld.config.ConfigLoader;
 import net.ledok.economy_ld.config.EconomyConfig;
+import net.ledok.economy_ld.auction.AuctionBidResult;
+import net.ledok.economy_ld.auction.AuctionBuyoutResult;
 import net.ledok.economy_ld.auction.AuctionRecord;
 import net.ledok.economy_ld.db.DatabaseFactory;
 import net.ledok.economy_ld.db.EconomyDatabase;
@@ -22,8 +24,8 @@ import java.util.Set;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public final class EconomyManager {
@@ -32,12 +34,15 @@ public final class EconomyManager {
     private final Logger logger;
     private final Set<UUID> adminModeActive = Collections.newSetFromMap(new ConcurrentHashMap<>());
     private volatile EconomyConfig config;
-    private ExecutorService dbExecutor;
+    private volatile ThreadPoolExecutor dbExecutor;
     private volatile EconomyDatabase database;
+    /** Set when the server starts stopping: no new economy actions, only the follow-ups of earlier ones. */
+    private volatile boolean stopping;
 
     private EconomyManager(Logger logger) {
         this.logger = logger;
-        this.config = ConfigLoader.load(logger);
+        // At mod init nothing is opened yet: a broken file gives defaults here, and start() refuses it.
+        this.config = ConfigLoader.loadOrDefaults(logger);
     }
 
     /**
@@ -59,22 +64,48 @@ public final class EconomyManager {
         return instance;
     }
 
-    /** Opens the database for the server that is starting. Does nothing while one is already open. */
+    /** Opens the database in the game directory (no server known). Does nothing while one is already open. */
     public synchronized void start() {
+        start(null);
+    }
+
+    /**
+     * Opens the database for the server that is starting (in single player inside its world folder, audit L14).
+     * Does nothing while one is already open.
+     */
+    public synchronized void start(@Nullable net.minecraft.server.MinecraftServer server) {
         if (database != null) {
             return;
         }
-        this.config = ConfigLoader.load(logger);
-        this.dbExecutor = Executors.newSingleThreadExecutor(r -> {
+        // A broken config throws here (ConfigLoader.ConfigException, naming the file and the JSON error), so
+        // the server fails to start instead of opening the default database file with default fees.
+        if (server != null && !server.isDedicatedServer()) {
+            // In single player a crash here would take the whole game down; each world has its own database
+            // (audit L14), so run on defaults with a loud warning instead.
+            try {
+                this.config = ConfigLoader.load(logger);
+            } catch (ConfigLoader.ConfigException e) {
+                logger.error("Economy config is broken; this single-player world runs on defaults: {}", e.getMessage());
+                this.config = ConfigLoader.loadOrDefaults(logger);
+            }
+        } else {
+            this.config = ConfigLoader.load(logger);
+        }
+        stoppingFollowUps.clear();
+        // Nothing from a previous world may be flushed into this one's database.
+        net.ledok.economy_ld.mail.MailBatcher.failPending("the previous server stopped before the mail was sent");
+        // A plain single-thread pool, so the shutdown drain can see when every queued task has finished.
+        this.dbExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), r -> {
             Thread thread = new Thread(r, "economy-ld-db");
             thread.setDaemon(true);
             return thread;
         });
-        EconomyDatabase opened = DatabaseFactory.create(config, dbExecutor);
+        this.stopping = false;
+        EconomyDatabase opened = DatabaseFactory.create(config, dbExecutor, server);
         opened.initialize().join();
         net.ledok.economy_ld.db.MailSql.setSystemExpiryDays(config.mail.systemExpiryDays);
         this.database = opened;
-        logger.info("Economy database opened ({})", config.sqlite.file);
+        logger.info("Economy database opened ({})", DatabaseFactory.sqlitePath(config, server));
         // Daily sell counts only matter for today; a week back is plenty for questions afterwards.
         opened.pruneDailySales(net.ledok.economy_ld.shop.ShopDay.key(config.shop, 7)).exceptionally(e -> {
             logger.warn("Failed to prune old daily shop sales", e);
@@ -85,6 +116,113 @@ public final class EconomyManager {
     /** Whether a server is running and the database is open. */
     public boolean isRunning() {
         return database != null;
+    }
+
+    /**
+     * Whether new economy actions (a buy, a sale, a bid, a withdraw, a mail claim, a payment) may start: the
+     * database is open and the server isn't stopping. From SERVER_STOPPING on this is false, so the shutdown
+     * drain ({@link #drainForShutdown}) only has to finish what was already started. Cheap; any thread.
+     * Follow-ups of earlier actions (refunds, item hand-outs, mail) don't check it and still run.
+     */
+    public boolean isAcceptingActions() {
+        return database != null && !stopping;
+    }
+
+    /**
+     * {@link #isAcceptingActions()} for a player's action: when refused, tells them with a toast
+     * ({@code economy_ld.toast.stopping}). Server thread.
+     */
+    public boolean acceptsActionFrom(net.minecraft.server.level.ServerPlayer player) {
+        if (isAcceptingActions()) {
+            return true;
+        }
+        net.ledok.economy_ld.network.EcoNotices.toast(player,
+                net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity.WARNING, "economy_ld.toast.stopping");
+        return false;
+    }
+
+    /** Follow-ups posted from other threads while the server is stopping; run on the server thread by the drain. */
+    private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> stoppingFollowUps =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+
+    /**
+     * Runs {@code task} on the server thread: use this instead of {@code server.execute} for every hop back
+     * from a database future. Once {@code MinecraftServer.runServer} has set {@code stopped} (before
+     * SERVER_STOPPING fires), {@code server.execute} no longer queues but runs the task inline on the calling
+     * thread — the database thread. While stopping, tasks from other threads are therefore queued here and run
+     * on the server thread by {@link #drainForShutdown} and {@link #shutdown}.
+     */
+    public static void onServer(net.minecraft.server.MinecraftServer server, Runnable task) {
+        EconomyManager manager = instance;
+        if (manager != null && manager.stopping && !server.isSameThread()) {
+            manager.stoppingFollowUps.add(task);
+            return;
+        }
+        server.execute(task);
+    }
+
+    /** Runs the queued stopping follow-ups. Server thread only. */
+    private void runStoppingFollowUps() {
+        Runnable task;
+        while ((task = stoppingFollowUps.poll()) != null) {
+            try {
+                task.run();
+            } catch (Throwable t) {
+                logger.error("Economy follow-up failed during shutdown", t);
+            }
+        }
+    }
+
+    /**
+     * At SERVER_STOPPING, on the server thread, while players are still online: refuses new actions, then
+     * waits until every queued database task has finished and the follow-ups they posted with
+     * {@link #onServer} (item hand-outs, refunds, mail claims) have run on this thread, sending the mail they
+     * batch, until nothing is left or {@code timeoutMillis} passes.
+     */
+    public void drainForShutdown(net.minecraft.server.MinecraftServer server, long timeoutMillis) {
+        stopping = true;
+        if (database == null) {
+            return;
+        }
+        if (!server.isSameThread()) {
+            logger.warn("Economy shutdown drain called off the server thread; follow-ups may be lost");
+            return;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        boolean[] timedOut = {false};
+        // managedBlock runs the server's pending tasks (ignoring the tick budget) until the condition holds.
+        server.managedBlock(() -> {
+            runStoppingFollowUps();
+            if (database != null) {
+                net.ledok.economy_ld.mail.MailBatcher.flush();
+            }
+            // Idle first, then the queue: a task that finishes after the poll above has already queued its
+            // follow-up by the time it counts as completed.
+            boolean idle = databaseIdle();
+            if (idle && stoppingFollowUps.isEmpty() && !net.ledok.economy_ld.mail.MailBatcher.hasPending()) {
+                return true;
+            }
+            if (System.nanoTime() - deadline > 0) {
+                timedOut[0] = true;
+                return true;
+            }
+            return false;
+        });
+        if (timedOut[0]) {
+            ThreadPoolExecutor executor = dbExecutor;
+            logger.error("Economy shutdown: work still pending after {} ms ({} database tasks, {} follow-ups); "
+                            + "anything still running may not reach its player",
+                    timeoutMillis, executor == null ? 0 : executor.getTaskCount() - executor.getCompletedTaskCount(),
+                    stoppingFollowUps.size());
+        } else {
+            logger.info("Economy shutdown: pending economy work finished");
+        }
+    }
+
+    /** Whether the database thread has finished every task queued so far. */
+    private boolean databaseIdle() {
+        ThreadPoolExecutor executor = dbExecutor;
+        return executor == null || executor.getCompletedTaskCount() == executor.getTaskCount();
     }
 
     public EconomyConfig getConfig() {
@@ -172,6 +310,20 @@ public final class EconomyManager {
 
     public String getAuctionConfig_accessMode() {
         return this.config.auction.accessMode;
+    }
+
+    /**
+     * As {@link #give(UUID, String, long)}, but refuses instead of clamping at {@link EconomyDatabase#MAX_BALANCE}:
+     * false, and nothing changes, when the new balance would be over it (admin {@code /eco give}, audit L8).
+     */
+    public CompletableFuture<Boolean> giveWithinCap(UUID uuid, String username, long amount) {
+        if (amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        if (amount > EconomyDatabase.MAX_BALANCE) {
+            return CompletableFuture.completedFuture(false);
+        }
+        return requireDatabase().addBalanceWithinCap(uuid, username, amount);
     }
 
     public CompletableFuture<Void> give(UUID uuid, String username, long amount) {
@@ -383,12 +535,16 @@ public final class EconomyManager {
         );
     }
 
-    public CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount) {
+    /** A bid at or above an available buy-now price comes back as {@code REACHES_BUYOUT} while buyout is enabled. */
+    public CompletableFuture<AuctionBidResult> placeBid(
+            UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount) {
         return requireDatabase().placeBid(auctionId, bidderUuid, bidderName, bidAmount,
-                config.auction.antiSnipeWindowSeconds, config.auction.antiSnipeExtensionSeconds);
+                config.auction.antiSnipeWindowSeconds, config.auction.antiSnipeExtensionSeconds,
+                config.auction.buyoutEnabled);
     }
 
-    public CompletableFuture<Boolean> buyout(UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent) {
+    public CompletableFuture<AuctionBuyoutResult> buyout(
+            UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent) {
         return requireDatabase().buyout(auctionId, buyerUuid, buyerName, serverTaxPercent);
     }
 
@@ -415,16 +571,31 @@ public final class EconomyManager {
     /**
      * Mails coins to a player (other mods' rewards, offline payments). Deliveries a player gets in the
      * same tick for the same topic — a dungeon's coins and its loot — arrive as one mail.
+     * <p>
+     * The future completes (off the server thread) once that mail is stored, at the end of the tick, and fails
+     * when it couldn't be stored or no database is open, so a caller can fall back (pay directly, drop, log).
      */
     public CompletableFuture<Void> deliverCurrency(UUID playerUuid, long amount, String reason) {
-        net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, null, 0, Math.min(amount, EconomyDatabase.MAX_BALANCE));
-        return CompletableFuture.completedFuture(null);
+        if (database == null) {
+            return undeliverable(playerUuid, reason, amount + " coins");
+        }
+        return net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, null, 0, Math.min(amount, EconomyDatabase.MAX_BALANCE));
     }
 
-    /** Mails items to a player; see {@link #deliverCurrency} for how one moment's deliveries are grouped. */
+    /**
+     * Mails items to a player; see {@link #deliverCurrency} for how one moment's deliveries are grouped and
+     * when the future completes.
+     */
     public CompletableFuture<Void> deliverItem(UUID playerUuid, ItemStack stack, int quantity, String reason) {
-        net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, stack, quantity, 0L);
-        return CompletableFuture.completedFuture(null);
+        if (database == null) {
+            return undeliverable(playerUuid, reason, quantity + " x " + stack);
+        }
+        return net.ledok.economy_ld.mail.MailBatcher.add(playerUuid, reason, stack, quantity, 0L);
+    }
+
+    private CompletableFuture<Void> undeliverable(UUID playerUuid, String reason, String what) {
+        logger.error("Can't mail {} to {} ({}): the economy database is not open", what, playerUuid, reason);
+        return CompletableFuture.failedFuture(new IllegalStateException("Economy database is not available"));
     }
 
     /** The mail database, for {@link net.ledok.economy_ld.mail.EconomyMail}. */
@@ -448,30 +619,64 @@ public final class EconomyManager {
         return requireDatabase().adjustAuctionBonusLimit(playerUuid, delta);
     }
 
+    /**
+     * Rereads the config file. When it can't be read or parsed the current config stays in use and the future
+     * fails with a {@link ConfigLoader.ConfigException} whose message names the file and the error. The database
+     * file and type are only read when a server starts.
+     */
     public CompletableFuture<Void> reloadConfig() {
         return CompletableFuture.runAsync(() -> {
-            this.config = ConfigLoader.load(logger);
+            EconomyConfig reloaded;
+            try {
+                reloaded = ConfigLoader.load(logger);
+            } catch (ConfigLoader.ConfigException e) {
+                logger.error("Config reload failed, keeping the current config: {}", e.getMessage(), e);
+                throw e;
+            }
+            this.config = reloaded;
             net.ledok.economy_ld.db.MailSql.setSystemExpiryDays(config.mail.systemExpiryDays);
             logger.info("Economy config reloaded");
         });
     }
 
-    /** Closes the database when the server stops; {@link #start()} reopens it for the next one. */
-    public synchronized void shutdown() {
+    /**
+     * Closes the database when the server stops (SERVER_STOPPED, after {@link #drainForShutdown}); {@link #start()}
+     * reopens it for the next one.
+     *
+     * @return true when the database thread finished every queued task; false when it was still busy after the
+     *         wait, so the caller keeps what those tasks need (the registry access) instead of pulling it away
+     */
+    public synchronized boolean shutdown() {
+        stopping = true;
+        // Anything left from a drain that timed out: run its follow-ups and send their mail while the
+        // database can still take it (SERVER_STOPPED runs on the server thread).
+        runStoppingFollowUps();
+        if (database != null) {
+            net.ledok.economy_ld.mail.MailBatcher.flush();
+        }
         EconomyDatabase closing = database;
-        database = null;
+        boolean terminated = true;
         // Let queued writes finish, so the next world's database thread never overlaps this one's.
-        if (dbExecutor != null) {
-            dbExecutor.shutdown();
+        ThreadPoolExecutor executor = dbExecutor;
+        if (executor != null) {
+            executor.shutdown();
             try {
-                if (!dbExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                    logger.warn("Economy database thread did not finish within 10 seconds");
+                if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+                    terminated = false;
+                    logger.error("Economy database thread still busy after 30 seconds ({} tasks left); "
+                            + "their results may be lost", executor.getTaskCount() - executor.getCompletedTaskCount());
                 }
             } catch (InterruptedException e) {
+                terminated = false;
                 Thread.currentThread().interrupt();
             }
             dbExecutor = null;
         }
+        // Follow-ups of the last tasks can still hand out items; mail they add can't be sent any more, so it
+        // fails and its callers fall back (logged as a lost mail).
+        runStoppingFollowUps();
+        database = null;
+        net.ledok.economy_ld.mail.MailBatcher.failPending("the server stopped before the mail was sent");
         if (closing != null) {
             try {
                 closing.shutdown().join();
@@ -480,5 +685,6 @@ public final class EconomyManager {
             }
         }
         adminModeActive.clear();
+        return terminated;
     }
 }

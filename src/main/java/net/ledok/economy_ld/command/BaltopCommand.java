@@ -23,7 +23,7 @@ public final class BaltopCommand {
 
     private static int execute(CommandSourceStack source, int count) {
         EconomyManager.getInstance().getTopBalances(count)
-                .whenComplete((top, error) -> source.getServer().execute(() -> {
+                .whenComplete((top, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.baltop.error"));
                         return;

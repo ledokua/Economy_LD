@@ -36,7 +36,7 @@ public final class CoinNetworking {
 
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(MoneyBagActionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     // Only DEPOSIT reaches the database; taking coins out of a bag stays unlimited.
                     if (payload.action() != MoneyBagActionC2SPacket.Action.DEPOSIT
                             || net.ledok.economy_ld.util.ActionLimiter.allow(context.player(),
@@ -45,7 +45,7 @@ public final class CoinNetworking {
                     }
                 }));
         ServerPlayNetworking.registerGlobalReceiver(PurseC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     if (net.ledok.economy_ld.util.ActionLimiter.allow(context.player(),
                             net.ledok.economy_ld.util.ActionLimiter.Kind.PURSE)) {
                         handlePurse(payload, context.player());
@@ -100,7 +100,7 @@ public final class CoinNetworking {
         UUID uuid = player.getUUID();
         var playerServer = player.server;
         EconomyManager.getInstance().getBalance(uuid, player.getName().getString())
-                .whenComplete((balance, error) -> playerServer.execute(() -> {
+                .whenComplete((balance, error) -> EconomyManager.onServer(playerServer, () -> {
                     ServerPlayer online = playerServer.getPlayerList().getPlayer(uuid);
                     if (error == null && online != null) {
                         ServerPlayNetworking.send(online, new WalletBalanceS2CPacket(balance));
@@ -113,6 +113,9 @@ public final class CoinNetworking {
      * (refused in creative mode, "no coins" when there are none). Server thread only.
      */
     public static void depositAll(ServerPlayer player) {
+        if (!EconomyManager.getInstance().acceptsActionFrom(player)) {
+            return; // the server is stopping (audit L3); says so once, not also "no coins"
+        }
         if (player.isCreative()) {
             Coins.canDeposit(player); // explains why
         } else if (Coins.depositAll(player) == 0L) {

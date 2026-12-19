@@ -74,6 +74,32 @@ class LoggedBalanceTest {
     }
 
     @Test
+    void giveLoggedAtTheCapRecordsWhatWasCredited() {
+        db.setBalance(player, "Mushroom", EconomyDatabase.MAX_BALANCE - 300).join();
+        db.addBalanceLogged(player, "Mushroom", 1000, "RAID_REWARD", null).join();
+        db.addBalanceLogged(player, "Mushroom", 50, "RAID_REWARD", null).join();
+
+        assertEquals(EconomyDatabase.MAX_BALANCE, db.getBalance(player, "Mushroom").join());
+        List<EconomyDatabase.TransactionEntry> history = db.getTransactionHistory(player, 10).join();
+        assertEquals(List.of(0L, 300L), history.stream().map(EconomyDatabase.TransactionEntry::amount).sorted().toList(),
+                "the amount the cap let through (audit L8), not the 1000 and 50 asked for");
+    }
+
+    @Test
+    void giveWithinCapRefusesInsteadOfClamping() {
+        db.setBalance(player, "Mushroom", EconomyDatabase.MAX_BALANCE - 300).join();
+
+        assertFalse(db.addBalanceWithinCap(player, "Mushroom", 301).join());
+        assertEquals(EconomyDatabase.MAX_BALANCE - 300, db.getBalance(player, "Mushroom").join());
+        assertTrue(db.addBalanceWithinCap(player, "Mushroom", 300).join());
+        assertEquals(EconomyDatabase.MAX_BALANCE, db.getBalance(player, "Mushroom").join());
+        assertFalse(db.addBalanceWithinCap(player, "Mushroom", 1).join());
+        UUID fresh = UUID.randomUUID();
+        assertTrue(db.addBalanceWithinCap(fresh, "Newcomer", 25).join());
+        assertEquals(25L, db.peekBalance(fresh).join());
+    }
+
+    @Test
     void oldGiveStillWritesNoRow() {
         db.addBalance(player, "Mushroom", 70).join();
         assertEquals(70L, db.getBalance(player, "Mushroom").join());

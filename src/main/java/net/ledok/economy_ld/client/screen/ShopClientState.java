@@ -24,6 +24,8 @@ public final class ShopClientState {
     private static final Map<UUID, long[]> ADMIN_COINS_BY_SHOP = new ConcurrentHashMap<>();
     private static final AtomicReference<UUID> LAST_SHOP_ID = new AtomicReference<>(new UUID(0L, 0L));
     private static final AtomicInteger SYNC_VERSION = new AtomicInteger(0);
+    /** The shop whose screen is open (zero: none known); syncs for any other shop are ignored. */
+    private static final AtomicReference<UUID> OPEN_SHOP_ID = new AtomicReference<>(new UUID(0L, 0L));
 
     private ShopClientState() {
     }
@@ -39,10 +41,33 @@ public final class ShopClientState {
         ADMIN_COINS_BY_SHOP.clear();
         LAST_SHOP_ID.set(new UUID(0L, 0L));
         SYNC_VERSION.set(0);
+        OPEN_SHOP_ID.set(new UUID(0L, 0L));
+    }
+
+    /**
+     * A shop screen opened for this shop: drops every cached shop so nothing from an earlier visit shows before the
+     * fresh sync arrives, and from now on accepts syncs for this shop only, so a late sync for the previous shop can't
+     * overwrite it (audit L15). The open packet is handled before the sync the server sends after it.
+     */
+    public static void beginShop(UUID shopId) {
+        LISTINGS_BY_SHOP.clear();
+        OWNER_BY_SHOP.clear();
+        ADMIN_BY_SHOP.clear();
+        OWNER_LABEL_BY_SHOP.clear();
+        OPEN_BALANCE_BY_SHOP.clear();
+        SOLD_TODAY.clear();
+        ADMIN_COINS_BY_SHOP.clear();
+        OPEN_SHOP_ID.set(shopId);
+        LAST_SHOP_ID.set(shopId);
+        SYNC_VERSION.incrementAndGet();
     }
 
     public static void setListings(UUID shopId, boolean adminShop, boolean ownerOrOperator, String ownerLabel, long openerBalance, List<ShopListing> listings,
                                    Map<UUID, Long> soldToday, long adminCoinsToday, long adminCoinsCap) {
+        UUID open = OPEN_SHOP_ID.get();
+        if (!open.equals(new UUID(0L, 0L)) && !open.equals(shopId)) {
+            return;
+        }
         for (ShopListing listing : listings) {
             SOLD_TODAY.remove(listing.id());
         }

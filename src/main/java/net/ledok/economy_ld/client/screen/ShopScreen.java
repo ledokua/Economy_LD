@@ -110,6 +110,9 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         super(handler, inventory, title, VectorCanvas.create(700, 400), Placement.Screen.center());
         canvas.theme(EcoTheme.current());
         fillWindow();
+        if (!handler.getShopId().equals(ZERO_UUID)) {
+            ShopClientState.beginShop(handler.getShopId());
+        }
         lastSyncVersion = ShopClientState.getSyncVersion();
         buildAll();
     }
@@ -499,8 +502,8 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         var mc = Minecraft.getInstance();
         int inInventory = 0;
         if (mc.player != null) {
-            for (int i = 0; i < mc.player.getInventory().getContainerSize(); i++) {
-                ItemStack s = mc.player.getInventory().getItem(i);
+            // The 36 main slots only, as the server takes them; worn armor and the off-hand don't count (audit L15).
+            for (ItemStack s : mc.player.getInventory().items) {
                 if (!s.isEmpty() && ItemStack.isSameItemSameComponents(s, listing.itemStack())) inInventory += s.getCount();
             }
         }

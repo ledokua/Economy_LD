@@ -58,6 +58,8 @@ public final class InventoryPurse {
             clampToBalance();
         });
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            // The next server starts with the panel closed, like a fresh session.
+            open = false;
             balance = -1;
             java.util.Arrays.fill(COUNTS, 0);
         });
@@ -215,7 +217,54 @@ public final class InventoryPurse {
     private static final class Panel extends AbstractWidget {
         private static final int ARROW_W = 12;
         private static final int ARROW_H = 8;
+        private static final Component WITHDRAW_LABEL = Component.translatable("economy_ld.purse.withdraw");
+        private static final Component PICK_TIP = Component.translatable("economy_ld.purse.pick_tip");
+        private static final Component LOADING = Component.literal("…");
         private final InventoryScreen screen;
+
+        // What the draw shows, rebuilt only when the balance, a count or the language changes (not every frame).
+        private long shownBalance = Long.MIN_VALUE;
+        private String shownLanguage;
+        private Component balanceText;
+        private int balanceWidth;
+        private final int[] shownCounts = new int[COUNTS.length];
+        private final ItemStack[] rowStacks = new ItemStack[COUNTS.length];
+        private final String[] rowCounts = new String[COUNTS.length];
+        private final Component[] rowTips = new Component[COUNTS.length];
+        private long shownTotal = -1;
+        private Component withdrawTip;
+        {
+            java.util.Arrays.fill(shownCounts, -1);
+        }
+
+        /** Refreshes the cached texts and stacks that changed since the last draw. */
+        private void refreshCache(Font font) {
+            String language = Minecraft.getInstance().getLanguageManager().getSelected();
+            if (balance != shownBalance || !language.equals(shownLanguage)) {
+                shownBalance = balance;
+                shownLanguage = language;
+                balanceText = balance < 0 ? LOADING : CoinText.amount(balance);
+                balanceWidth = font.width(balanceText);
+            }
+            for (int i = 0; i < COUNTS.length; i++) {
+                if (COUNTS[i] != shownCounts[i]) {
+                    shownCounts[i] = COUNTS[i];
+                    CoinItem coin = ModItems.COINS.get(i);
+                    rowStacks[i] = new ItemStack(coin, Math.max(1, Math.min(CoinItem.MAX_STACK, COUNTS[i])));
+                    rowCounts[i] = String.format(Locale.ROOT, "×%,d", COUNTS[i]);
+                }
+                if (rowTips[i] == null) {
+                    CoinItem coin = ModItems.COINS.get(i);
+                    rowTips[i] = Component.translatable("economy_ld.purse.row", coin.getName(new ItemStack(coin)),
+                            CoinText.amount(coin.value()));
+                }
+            }
+            long total = total();
+            if (total != shownTotal) {
+                shownTotal = total;
+                withdrawTip = total > 0 ? Component.translatable("economy_ld.purse.withdraw_tip", CoinText.amount(total)) : PICK_TIP;
+            }
+        }
 
         Panel(InventoryScreen screen) {
             super(0, 0, W, H, Component.translatable("economy_ld.purse.title"));
@@ -268,8 +317,8 @@ public final class InventoryPurse {
             g.fill(x + 2, y + H - 2, x + W - 1, y + H - 1, 0xFF555555);
             g.fill(x + W - 2, y + 2, x + W - 1, y + H - 1, 0xFF555555);
 
-            Component balanceText = balance < 0 ? Component.literal("…") : CoinText.amount(balance);
-            int bw = font.width(balanceText);
+            refreshCache(font);
+            int bw = balanceWidth;
             float scale = bw > W - 2 * PAD ? (W - 2f * PAD) / bw : 1f;
             g.pose().pushPose();
             g.pose().translate(x + W / 2f - bw * scale / 2f, y + PAD, 0);
@@ -279,36 +328,30 @@ public final class InventoryPurse {
 
             tooltip = null;
             for (int i = 0; i < COUNTS.length; i++) {
-                CoinItem coin = ModItems.COINS.get(i);
                 int ry = rowY(i);
-                ItemStack stack = new ItemStack(coin, Math.max(1, Math.min(CoinItem.MAX_STACK, COUNTS[i])));
-                g.renderItem(stack, x + PAD, ry + 1);
-                String count = String.format(Locale.ROOT, "×%,d", COUNTS[i]);
-                g.drawString(font, count, x + PAD + 20, ry + 5, COUNTS[i] > 0 ? 0xFF202020 : 0xFF8B8B8B, false);
+                g.renderItem(rowStacks[i], x + PAD, ry + 1);
+                g.drawString(font, rowCounts[i], x + PAD + 20, ry + 5, COUNTS[i] > 0 ? 0xFF202020 : 0xFF8B8B8B, false);
                 boolean upOn = COUNTS[i] < maxFor(i);
                 boolean downOn = COUNTS[i] > 0;
                 drawArrow(g, font, arrowX(), ry + 1, true, upOn, isOver(mouseX, mouseY, arrowX(), ry + 1, ARROW_W, ARROW_H));
                 drawArrow(g, font, arrowX(), ry + 1 + ARROW_H + 1, false, downOn,
                         isOver(mouseX, mouseY, arrowX(), ry + 1 + ARROW_H + 1, ARROW_W, ARROW_H));
                 if (isOver(mouseX, mouseY, x + PAD, ry, W - 2 * PAD - ARROW_W, ROW_H)) {
-                    tooltip = Component.translatable("economy_ld.purse.row", coin.getName(new ItemStack(coin)),
-                            CoinText.amount(coin.value()));
+                    tooltip = rowTips[i];
                 }
             }
 
-            long total = total();
+            long total = shownTotal;
             boolean canWithdraw = total > 0 && (balance < 0 || total <= balance);
             int by = buttonY();
             boolean hover = isOver(mouseX, mouseY, x + PAD, by, W - 2 * PAD, BUTTON_H);
             int fill = !canWithdraw ? 0xFF6E6E6E : hover ? 0xFF3C63F0 : 0xFF2B4FD8;
             g.fill(x + PAD, by, x + W - PAD, by + BUTTON_H, 0xFF101A40);
             g.fill(x + PAD + 1, by + 1, x + W - PAD - 1, by + BUTTON_H - 1, fill);
-            Component label = Component.translatable("economy_ld.purse.withdraw");
+            Component label = WITHDRAW_LABEL;
             g.drawString(font, label, x + W / 2 - font.width(label) / 2, by + 3, canWithdraw ? 0xFFFFFFFF : 0xFFB0B0B0, true);
             if (hover) {
-                tooltip = total > 0
-                        ? Component.translatable("economy_ld.purse.withdraw_tip", CoinText.amount(total))
-                        : Component.translatable("economy_ld.purse.pick_tip");
+                tooltip = withdrawTip;
             }
         }
 

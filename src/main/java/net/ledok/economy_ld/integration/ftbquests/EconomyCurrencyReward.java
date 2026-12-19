@@ -15,6 +15,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.level.ServerPlayer;
 
+import java.util.concurrent.CompletableFuture;
+
 /**
  * FTB Quests reward that grants Economy_LD currency to the claiming player.
  */
@@ -75,12 +77,25 @@ public class EconomyCurrencyReward extends Reward {
         }
 
         String username = player.getGameProfile().getName();
-        EconomyManager.getInstance().give(player.getUUID(), username, amount)
+        CompletableFuture<Void> paid;
+        try {
+            paid = EconomyManager.getInstance().give(player.getUUID(), username, amount);
+        } catch (RuntimeException e) {
+            // No database open (the server is stopping): the mail fallback below logs it loudly.
+            paid = CompletableFuture.failedFuture(e);
+        }
+        paid
                 .exceptionally(throwable -> {
                     // FTB Quests has already recorded the claim, so the reward must not just vanish:
                     // mail it instead, which retries the write through a separate path.
                     EconomyLdMod.LOGGER.error("Failed to grant FTB Quests currency reward to {}; mailing it instead", username, throwable);
-                    EconomyManager.getInstance().deliverCurrency(player.getUUID(), amount, "QUEST_REWARD");
+                    EconomyManager.getInstance().deliverCurrency(player.getUUID(), amount, "QUEST_REWARD")
+                            .exceptionally(mailError -> {
+                                EconomyLdMod.LOGGER.error("LOST an FTB Quests currency reward of {} for {} ({}): "
+                                        + "neither the payment nor the mail could be stored; grant it by hand",
+                                        amount, username, player.getUUID(), mailError);
+                                return null;
+                            });
                     return null;
                 });
 

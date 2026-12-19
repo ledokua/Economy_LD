@@ -48,7 +48,13 @@ public class EconomyLdMod implements ModInitializer {
         CoinNetworking.registerServerReceivers();
 
         if (FabricLoader.getInstance().isModLoaded("ftbquests")) {
-            net.ledok.economy_ld.integration.ftbquests.FtbQuestsIntegration.register();
+            // fabric.mod.json only suggests ftbquests "*": a version whose API moved must not stop the server.
+            try {
+                net.ledok.economy_ld.integration.ftbquests.FtbQuestsIntegration.register();
+            } catch (LinkageError | Exception e) {
+                LOGGER.warn("FTB Quests integration disabled: this FTB Quests version is not compatible "
+                        + "(the Economy_LD currency reward is unavailable)", e);
+            }
         }
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             BalanceCommand.register(dispatcher);
@@ -60,7 +66,7 @@ public class EconomyLdMod implements ModInitializer {
         });
 
         net.ledok.economy_ld.util.PermissionHelper.initialize();
-        ServerLifecycleEvents.SERVER_STARTING.register(server -> EconomyManager.getInstance().start());
+        ServerLifecycleEvents.SERVER_STARTING.register(server -> EconomyManager.getInstance().start(server));
         ServerLifecycleEvents.SERVER_STARTED.register(server -> ServerRegistryAccess.set(server.registryAccess()));
 
         AuctionExpiryTicker auctionTicker = new AuctionExpiryTicker();
@@ -72,9 +78,15 @@ public class EconomyLdMod implements ModInitializer {
             }
             net.ledok.economy_ld.mail.MailNotifier.drain(server);
         });
+        // SERVER_STOPPING fires at the start of stopServer, on the server thread, before players are saved and
+        // kicked: refuse new economy actions, then finish what is in flight — database tasks and the
+        // server-thread follow-ups they post (a paid buy's items, a claimed mail's items, a withdraw's
+        // coins) — while the players are still online to receive it.
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            if (EconomyManager.getInstance().isRunning()) {
-                net.ledok.economy_ld.mail.MailBatcher.flush();
+            try {
+                EconomyManager.getInstance().drainForShutdown(server, 15_000L);
+            } catch (Exception e) {
+                LOGGER.error("Error while finishing economy work before the server stops", e);
             }
         });
 
@@ -100,15 +112,22 @@ public class EconomyLdMod implements ModInitializer {
             // rewards, an offline /pay finishing) can still queue mail: send it before the database
             // closes, and keep the registry access until the executor has drained, since queued
             // mail inserts serialize items with it.
+            boolean drained = false;
             try {
                 if (EconomyManager.getInstance().isRunning()) {
                     net.ledok.economy_ld.mail.MailBatcher.flush();
                 }
-                EconomyManager.getInstance().shutdown();
+                drained = EconomyManager.getInstance().shutdown();
             } catch (Exception e) {
                 LOGGER.error("Error while shutting down economy manager", e);
             } finally {
-                ServerRegistryAccess.clear();
+                if (drained) {
+                    ServerRegistryAccess.clear();
+                } else {
+                    // Tasks still on the database thread may serialize items: leave them the registry
+                    // access (the next server start replaces it) rather than failing them halfway.
+                    LOGGER.error("Economy database thread did not finish; keeping the registry access for it");
+                }
             }
         });
     }

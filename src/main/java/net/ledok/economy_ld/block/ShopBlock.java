@@ -27,7 +27,9 @@ import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.StateDefinition;
-import net.minecraft.world.SimpleMenuProvider;
+import net.fabricmc.fabric.api.screenhandler.v1.ExtendedScreenHandlerFactory;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.phys.BlockHitResult;
 
 import java.util.List;
@@ -61,6 +63,41 @@ public class ShopBlock extends BaseEntityBlock {
                     : "economy_ld.block.shop.break_denied"), true);
             return false;
         });
+    }
+
+    /**
+     * Whether this player may manage this shop right now: the owner of a player shop, or staff with
+     * {@code economy_ld.admin.shop.manage} and admin mode on for an admin shop. Used when the menu opens and
+     * again on every manage packet, so losing the node or leaving admin mode takes effect at once (audit L1).
+     */
+    public static boolean canManage(ServerPlayer player, ShopBlockEntity shop) {
+        if (shop.isAdminShop()) {
+            return PermissionHelper.check(player, "economy_ld.admin.shop.manage", 2)
+                    && EconomyManager.getInstance().isAdminModeActive(player.getUUID());
+        }
+        return player.getUUID().equals(shop.getOwnerUuid());
+    }
+
+    /** Opens the shop menu; the client gets the shop id and position with the open packet (audit L15). */
+    protected static void openShopMenu(ServerPlayer player, UUID shopId, boolean adminShop, boolean ownerOrOperator, BlockPos pos) {
+        BlockPos menuPos = pos.immutable();
+        player.openMenu(new ExtendedScreenHandlerFactory<ShopBrowseScreenHandler.OpenData>() {
+            @Override
+            public ShopBrowseScreenHandler.OpenData getScreenOpeningData(ServerPlayer p) {
+                return new ShopBrowseScreenHandler.OpenData(shopId, menuPos);
+            }
+
+            @Override
+            public Component getDisplayName() {
+                return Component.empty();
+            }
+
+            @Override
+            public AbstractContainerMenu createMenu(int syncId, Inventory inventory, Player p) {
+                return new ShopBrowseScreenHandler(syncId, inventory, shopId, adminShop, ownerOrOperator, menuPos);
+            }
+        });
+        ShopNetworking.syncShop(player, shopId, adminShop, ownerOrOperator);
     }
 
     public ShopBlock(Properties properties) {
@@ -126,17 +163,12 @@ public class ShopBlock extends BaseEntityBlock {
         ensureShopRecord(level, pos, shopBe, serverPlayer, false, false);
         UUID shopId = shopBe.getShopId();
         boolean isAdminShop = shopBe.isAdminShop();
-        boolean ownerOrOperator = serverPlayer.getUUID().equals(shopBe.getOwnerUuid());
+        boolean ownerOrOperator = canManage(serverPlayer, shopBe);
 
         if (shopId == null) {
             return InteractionResult.CONSUME;
         }
-        BlockPos menuPos = pos.immutable();
-        serverPlayer.openMenu(new SimpleMenuProvider(
-                (syncId, inventory, p) -> new ShopBrowseScreenHandler(syncId, inventory, shopId, isAdminShop, ownerOrOperator, menuPos),
-                Component.empty()
-        ));
-        ShopNetworking.syncShop(serverPlayer, shopId, isAdminShop, ownerOrOperator);
+        openShopMenu(serverPlayer, shopId, isAdminShop, ownerOrOperator, pos);
         return InteractionResult.CONSUME;
     }
 
@@ -172,7 +204,7 @@ public class ShopBlock extends BaseEntityBlock {
                     EconomyLdMod.LOGGER.error("Failed to delete shop {} after block removal; its listings stay in the database", shopId, error);
                     return;
                 }
-                server.execute(() -> returnStockToOwner(server, ownerUuid, listings));
+                EconomyManager.onServer(server, () -> returnStockToOwner(server, ownerUuid, listings));
             });
         }
 

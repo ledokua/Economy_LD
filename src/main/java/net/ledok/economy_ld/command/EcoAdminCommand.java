@@ -8,6 +8,7 @@ import com.mojang.brigadier.context.ParsedCommandNode;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.ledok.economy_ld.EconomyLdMod;
+import net.ledok.economy_ld.db.EconomyDatabase;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.util.CurrencyFormatter;
 import net.ledok.economy_ld.util.PermissionHelper;
@@ -96,7 +97,7 @@ public final class EcoAdminCommand {
     private static int history(CommandSourceStack source, String username, int count) {
         KnownPlayers.resolve(source, username)
                 .thenCompose(target -> EconomyManager.getInstance().getTransactionHistory(target.uuid(), count))
-                .whenComplete((entries, error) -> source.getServer().execute(() -> {
+                .whenComplete((entries, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.history.error");
                         return;
@@ -130,6 +131,10 @@ public final class EcoAdminCommand {
     private static int forTargets(CommandContext<CommandSourceStack> ctx, long amount, NamedHandler handler)
             throws CommandSyntaxException {
         CommandSourceStack source = ctx.getSource();
+        if (!EconomyManager.getInstance().isAcceptingActions()) { // audit L3: the server is stopping
+            source.sendFailure(Component.translatable("economy_ld.toast.stopping.body"));
+            return 0;
+        }
         Collection<ServerPlayer> targets;
         try {
             targets = EntityArgument.getPlayers(ctx, "targets");
@@ -167,12 +172,19 @@ public final class EcoAdminCommand {
 
     private static void give(CommandSourceStack source, CompletableFuture<KnownPlayers.Resolved> resolved, String username, long amount) {
         EconomyManager manager = EconomyManager.getInstance();
-        resolved.thenCompose(target -> manager.give(target.uuid(), target.username(), amount)
-                        .thenCompose(v -> logQuietly("ADMIN_GIVE", target, amount, source))
-                        .thenApply(v -> target))
-                .whenComplete((target, error) -> source.getServer().execute(() -> {
+        // Refused, not clamped, when the wallet would go over the cap (audit L8).
+        resolved.thenCompose(target -> manager.giveWithinCap(target.uuid(), target.username(), amount)
+                        .thenCompose(added -> Boolean.TRUE.equals(added)
+                                ? logQuietly("ADMIN_GIVE", target, amount, source).thenApply(v -> target)
+                                : CompletableFuture.completedFuture((KnownPlayers.Resolved) null)))
+                .whenComplete((target, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.give.error");
+                        return;
+                    }
+                    if (target == null) {
+                        source.sendFailure(Component.translatable("economy_ld.command.eco.give.over_cap", username,
+                                CurrencyFormatter.format(EconomyDatabase.MAX_BALANCE)));
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.give.success",
@@ -195,12 +207,16 @@ public final class EcoAdminCommand {
     }
 
     private static int take(CommandSourceStack source, String username, long amount) {
+        if (!EconomyManager.getInstance().isAcceptingActions()) { // audit L3: the server is stopping
+            source.sendFailure(Component.translatable("economy_ld.toast.stopping.body"));
+            return 0;
+        }
         EconomyManager manager = EconomyManager.getInstance();
         KnownPlayers.resolve(source, username).thenCompose(target -> manager.take(target.uuid(), target.username(), amount)
                         .thenCompose(success -> Boolean.TRUE.equals(success)
                                 ? manager.logTransaction("ADMIN_TAKE", target.uuid(), null, amount, "by " + source.getTextName()).thenApply(v -> success)
                                 : CompletableFuture.completedFuture(success)))
-                .whenComplete((success, error) -> source.getServer().execute(() -> {
+                .whenComplete((success, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.take.error");
                         return;
@@ -215,11 +231,16 @@ public final class EcoAdminCommand {
     }
 
     private static void set(CommandSourceStack source, CompletableFuture<KnownPlayers.Resolved> resolved, String username, long amount) {
+        if (amount > EconomyDatabase.MAX_BALANCE) {
+            source.sendFailure(Component.translatable("economy_ld.command.eco.set.over_cap",
+                    CurrencyFormatter.format(EconomyDatabase.MAX_BALANCE)));
+            return;
+        }
         EconomyManager manager = EconomyManager.getInstance();
         resolved.thenCompose(target -> manager.set(target.uuid(), target.username(), amount)
                         .thenCompose(v -> logQuietly("ADMIN_SET", target, amount, source))
                         .thenApply(v -> target))
-                .whenComplete((target, error) -> source.getServer().execute(() -> {
+                .whenComplete((target, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.set.error");
                         return;
@@ -231,7 +252,7 @@ public final class EcoAdminCommand {
 
     private static int balance(CommandSourceStack source, String username) {
         EconomyManager.getInstance().getBalanceByUsername(username)
-                .whenComplete((balanceOpt, error) -> source.getServer().execute(() -> {
+                .whenComplete((balanceOpt, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.eco.balance.error", username));
                         return;
@@ -251,9 +272,13 @@ public final class EcoAdminCommand {
 
     private static int reload(CommandSourceStack source) {
         EconomyManager.getInstance().reloadConfig()
-                .whenComplete((ignored, error) -> source.getServer().execute(() -> {
+                .whenComplete((ignored, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
-                        source.sendFailure(Component.translatable("economy_ld.command.eco.reload.error"));
+                        // The file name and the JSON error (line and column), so the admin knows what to fix.
+                        Throwable cause = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                                ? error.getCause() : error;
+                        source.sendFailure(Component.translatable("economy_ld.command.eco.reload.error_detail",
+                                String.valueOf(cause.getMessage())));
                         return;
                     }
                     source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.reload.success"), true);

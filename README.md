@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.11. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.12. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -244,9 +244,10 @@ can neither bid on nor buy out their own listing.
 `now + max(window, extension)` — two more minutes with the defaults. Set the window to 0 to turn it off.
 
 **Buyout** ends the auction at once: the seller is paid `buyout − tax` **straight into their wallet**, any
-standing bidder is refunded to their wallet, and the item is mailed to the buyer. It is available only
-until a bid reaches the buyout price and only while the auction is running — an auction past its end time
-belongs to its high bidder even in the second before settlement picks it up.
+standing bidder is refunded to their wallet, and the item is mailed to the buyer. A bid at or above the
+buyout price is a buyout: the bidder pays the buyout price, not their bid, and the auction ends. Buyout works
+only while the auction is running — an auction past its end time belongs to its high bidder even in the
+second before settlement picks it up.
 
 **Expiry** is settled server-side. With no bids, the item is mailed back to the seller. With a winning
 bid, the item is mailed to the winner and the seller's `winning bid − tax` is **mailed as coins** —
@@ -256,7 +257,9 @@ that would have ended during an outage ends the moment the server comes back.
 
 **Canceling** works only while an auction has no bid at all. Once someone has bid, nobody can cancel it —
 not the seller and not an operator with `economy_ld.admin.auction_cancel`. A canceled item is mailed back to
-the seller like anything else.
+the seller like anything else. `/ah cancel <id>` needs at least 4 characters of the id, matches only your own
+auctions (any auction for staff with `economy_ld.admin.auction_cancel`) and refuses an id that matches more
+than one.
 
 | Limit | Value |
 |---|---|
@@ -412,7 +415,7 @@ client that cannot receive the toast channel gets the same text as chat instead.
 /ah                                          open the auction house
 /ah list                                     your active listings, with their 8-character ids
 /ah bids                                     auctions where you are the highest bidder
-/ah cancel <id>                              cancel a bid-free listing by the id from /ah list
+/ah cancel <id>                              cancel a bid-free listing by the id from /ah list (4+ characters)
 
 /eco give <targets> <amount>                 add coins — a name (online or offline) or a selector such as @a
 /eco take <player> <amount>                  remove coins, by name — works on an offline player who has a wallet
@@ -469,7 +472,7 @@ on the next load.
 
 | Key | Default | What it does |
 |---|---|---|
-| `sqlite.file` | `"economy_ld.db"` | Resolved against the **game** directory, not `config/`. **Restart required** |
+| `sqlite.file` | `"economy_ld.db"` | A relative path is resolved against the server root (a single-player world: its save folder), not `config/`. **Restart required** |
 | `currency.name` | `"LC"` | Nothing reads it |
 | `currency.symbol` | `"LC"` | Appended to amounts in command replies and the FTB Quests reward label. Screens, toasts and coin tooltips draw the gold coin |
 | `auction.listingFeePercent` | `5` | Percent of the start price, charged at listing time. 0 = free listings |
@@ -491,9 +494,9 @@ on the next load.
 Percentages use integer division, so they round down to nothing on small amounts: at the default 5% fee,
 anything listed under 20 LC is listed free.
 
-A malformed config is invisible in game. The loader logs one error, runs on built-in defaults and leaves
-the broken file alone — so the file keeps showing your settings while the server runs on the defaults, and
-`/eco reload` still reports success. Check the log after editing.
+A malformed config stops the server at startup with an error naming the file and the JSON problem; the
+broken file is never overwritten with defaults. `/eco reload` with a malformed file keeps the config already
+running and shows the error. A missing file is still created with defaults.
 
 ## Storage and backups
 
@@ -520,10 +523,10 @@ is around 15 MB, since it carries native binaries for every platform. MariaDB su
   reward above it is refused — far beyond any real economy, but it keeps the arithmetic from overflowing.
 - **A database it cannot open is fatal at startup.** An unwritable `sqlite.file` path stops the server
   while it starts rather than running with the economy switched off.
-- **Single player shares one economy across worlds.** The database opens when a world's server starts and
-  closes when it stops, so a client that only joins servers never creates one. In single player, though,
-  every world on that installation uses the same `economy_ld.db` — a new world does not get a new economy,
-  and copying a save to a friend carries no shops, prices or balances with it.
+- **Each single-player world has its own economy.** The database opens when a world's server starts and
+  closes when it stops, so a client that only joins servers never creates one. In single player a relative
+  `sqlite.file` is resolved against the world's save folder (since 1.0.12; an older shared
+  `.minecraft/economy_ld.db` is not moved), so copying a save carries its economy with it.
 
 **To reset the economy**, stop the server, delete or replace `economy_ld.db` and start again. There is no
 in-game command for it. Every shop block left in the world keeps a shop id that now
@@ -545,7 +548,7 @@ that same database.
 |---|---|
 | Config | `config/economy_ld.json` |
 | Client settings | `config/economy_ld-client.json` on each player's own game — the screen theme |
-| SQLite database | `<game directory>/economy_ld.db` (the `sqlite.file` key) — the server root, or `.minecraft` on a client |
+| SQLite database | `economy_ld.db` (the `sqlite.file` key) — in the server root, or in the world's save folder in single player |
 | Shop ownership | The shop block's own NBT — its shop id, owner and admin flag |
 | Everything else | The database: `wallets`, `shops`, `shop_listings`, `auctions`, `pending_deliveries`, `player_auction_limits`, `transactions` |
 | Languages | English and Ukrainian, bundled |
@@ -561,10 +564,10 @@ that same database.
 | Every `/eco` command is denied although you are op | LuckPerms is installed and the `economy_ld.*` nodes are not granted. Op level no longer applies to players |
 | *Player 'X' has never joined this server* for someone who has | They last joined before this version and have no wallet row yet; it is created at their next login |
 | Feedback arrives as chat lines instead of toasts | That client cannot receive the toast channel — usually a version mismatch between client and server |
-| An auction sits at *ENDED* and never settles | Usually a stale screen: ENDED is drawn client-side the moment the timer runs out, and settling does not rebroadcast the market, so an open screen keeps the row until you reopen it or someone acts on the auction house. If a freshly opened screen still shows it, the expiry pass is failing — check the log, where the first failure prints a stack trace and later ones drop to debug |
+| An auction sits at *ENDED* and never settles | ENDED is drawn client-side the moment the timer runs out; open screens are updated once the expiry pass settles it, within a few seconds. If it stays, the expiry pass is skipping it — check the log: an auction whose item can no longer be read (its mod was removed) is left active and logged rather than settled |
 | Items disappeared from a player's mail | The mail expired (`mail.systemExpiryDays`, 7 days for automatic mail), counted in real-world time including any downtime. Deleted mail cannot be recovered |
 | A shop lost all its stock | Someone broke the block — or blew it up — while the owner was offline. There is no block protection here |
-| `/eco reload` reports success but nothing changed | Reload re-reads the config only — database settings need a restart — and it reports success even when the file failed to parse and the defaults were used |
+| `/eco reload` reports success but nothing changed | Reload re-reads the config only — database settings need a restart. A file that fails to parse is reported and the running config is kept |
 
 ## Known limits
 
@@ -589,6 +592,13 @@ An honest list of the sharp edges in this version:
 - **Auction actions need the auction house open**, opened where `accessMode` allows. In `block` mode a player
   without `economy_ld.auction.remote` must stay within 8 blocks of the Auction Block they used. A client older
   than 1.0.11 doesn't report closing the screen, so it keeps getting market updates until it leaves.
+- **Items from a removed mod stay put.** A mail or expired auction holding an item that can no longer be read
+  is left unclaimed or unsettled and logged, so its coins don't move without it. Such auctions are hidden from
+  the market but still count toward the seller's listing limit.
+- **Shutdown waits for economy work.** When the server stops, new economy actions are refused (with a toast)
+  and the server waits up to 15 seconds for purchases, claims and refunds already under way to finish.
+- **Shop purchases that don't fit are mailed.** A bulk buy, TAKE or refund puts what fits in the inventory
+  and mails the rest; nothing is dropped on the ground.
 - `currency.name` changes nothing; screen wording, such as a shop's "<owner>'s Wares" title, lives in the
   language file.
 
@@ -596,7 +606,7 @@ An honest list of the sharp edges in this version:
 
 No chest shops or sign shops — trading happens at the mod's own blocks. No bank, interest, loans or ATM.
 No shop rent or upkeep. No per-world or per-dimension economies: one balance per
-player per installation. And no bridge to any other economy mod or shared economy API — the only
+player per server (or per single-player world). And no bridge to any other economy mod or shared economy API — the only
 integration surface is this mod's own manager, so running it alongside another economy mod gives players
 two unrelated balances.
 

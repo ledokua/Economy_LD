@@ -1,11 +1,11 @@
 package net.ledok.economy_ld.network;
 
-import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.ledok.economy_ld.EconomyLdMod;
+import net.ledok.economy_ld.auction.AuctionBidResult;
+import net.ledok.economy_ld.auction.AuctionBuyoutResult;
 import net.ledok.economy_ld.auction.AuctionRecord;
-import net.ledok.economy_ld.client.screen.AuctionClientState;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.auction.AuctionViewers;
 import net.ledok.economy_ld.network.packet.c2s.AuctionClosedC2SPacket;
@@ -60,27 +60,28 @@ public final class AuctionNetworking {
      * (audit M4), and isn't sending actions faster than {@link ActionLimiter} allows (audit M2).
      */
     private static boolean mayAct(ServerPlayer player) {
-        return AuctionViewers.canAct(player) && ActionLimiter.allow(player, ActionLimiter.Kind.AUCTION);
+        return AuctionViewers.canAct(player) && ActionLimiter.allow(player, ActionLimiter.Kind.AUCTION)
+                && EconomyManager.getInstance().acceptsActionFrom(player);
     }
 
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(PlaceAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     if (mayAct(context.player())) handlePlaceAuction(payload, context.player());
                 }));
 
         ServerPlayNetworking.registerGlobalReceiver(PlaceBidC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     if (mayAct(context.player())) handlePlaceBid(payload, context.player());
                 }));
 
         ServerPlayNetworking.registerGlobalReceiver(BuyoutAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     if (mayAct(context.player())) handleBuyout(payload, context.player());
                 }));
 
         ServerPlayNetworking.registerGlobalReceiver(CancelAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> {
+                EconomyManager.onServer(context.server(), () -> {
                     if (mayAct(context.player())) handleCancel(payload, context.player());
                 }));
 
@@ -88,21 +89,11 @@ public final class AuctionNetworking {
                 AuctionViewers.closed(context.player().getUUID()));
     }
 
-    public static void registerClientReceivers() {
-        ClientPlayNetworking.registerGlobalReceiver(AuctionListSyncS2CPacket.TYPE, (payload, context) -> {
-            AuctionClientState.setAuctions(payload.auctions());
-            AuctionClientState.setPlayerBalance(payload.playerBalance());
-            AuctionClientState.setListingFeePercent(payload.listingFeePercent());
-        });
-        ClientPlayNetworking.registerGlobalReceiver(OpenAuctionScreenS2CPacket.TYPE, (payload, context) ->
-                AuctionClientState.markOpenRequested());
-    }
-
     public static void syncAuctionsToPlayer(ServerPlayer player) {
         EconomyManager manager = EconomyManager.getInstance();
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenAccept(auctions -> manager.getBalance(player.getUUID(), player.getName().getString())
-                        .thenAccept(balance -> player.server.execute(() ->
+                        .thenAccept(balance -> EconomyManager.onServer(player.server, () ->
                                 ServerPlayNetworking.send(player, new AuctionListSyncS2CPacket(
                                         auctions,
                                         balance,
@@ -116,14 +107,14 @@ public final class AuctionNetworking {
      */
     public static void syncAuctionsToAll(MinecraftServer server) {
         EconomyManager manager = EconomyManager.getInstance();
-        manager.getActiveAuctions(server.registryAccess()).thenAccept(auctions -> server.execute(() -> {
+        manager.getActiveAuctions(server.registryAccess()).thenAccept(auctions -> EconomyManager.onServer(server, () -> {
             for (java.util.UUID viewer : List.copyOf(AuctionViewers.viewers())) {
                 ServerPlayer player = server.getPlayerList().getPlayer(viewer);
                 if (player == null) {
                     AuctionViewers.closed(viewer);
                     continue;
                 }
-                manager.peekBalance(viewer).thenAccept(balance -> server.execute(() -> {
+                manager.peekBalance(viewer).thenAccept(balance -> EconomyManager.onServer(server, () -> {
                     ServerPlayer live = server.getPlayerList().getPlayer(viewer);
                     if (live != null) {
                         ServerPlayNetworking.send(live, new AuctionListSyncS2CPacket(
@@ -201,7 +192,7 @@ public final class AuctionNetworking {
                     return manager.getPlayerAuctions(player.getUUID(), player.server.registryAccess())
                             .thenApply(ownAuctions -> new PlaceAuctionResult(false, ownAuctions.size() >= limit, limit));
                 }))
-                .whenComplete((result, error) -> player.server.execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(player.server, () -> {
                     if (error != null || result == null || !result.success()) {
                         // Listing didn't happen — give the items back.
                         long dropped = InventoryOps.giveOrMail(player.server, player.getUUID(), item, quantity);
@@ -240,25 +231,29 @@ public final class AuctionNetworking {
         EconomyManager manager = EconomyManager.getInstance();
         long bidAmount = Math.min(MAX_PRICE, Math.max(1L, payload.bidAmount()));
 
+        // The snapshot only names the item; who was outbid and what they got back come from the bid's own transaction.
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenCompose(auctions -> {
-                    AuctionRecord current = auctions.stream()
-                            .filter(auction -> auction.id().equals(payload.auctionId()))
-                            .findFirst()
-                            .orElse(null);
-
+                    AuctionRecord current = find(auctions, payload.auctionId());
                     return manager.placeBid(payload.auctionId(), player.getUUID(), player.getName().getString(), bidAmount)
-                            .thenApply(success -> new BidResult(current, Boolean.TRUE.equals(success)));
+                            .thenApply(result -> new BidResult(current, result));
                 })
-                .whenComplete((result, error) -> player.server.execute(() -> {
-                    if (error != null || result == null) {
+                .whenComplete((result, error) -> EconomyManager.onServer(player.server, () -> {
+                    if (error != null || result == null || result.result() == null) {
                         EconomyLdMod.LOGGER.warn("Failed to place bid {}", payload.auctionId(), error);
                         playFail(player);
                         EcoNotices.failed(player);
                         return;
                     }
 
-                    if (!result.success()) {
+                    AuctionBidResult bid = result.result();
+                    if (bid.outcome() == AuctionBidResult.Outcome.REACHES_BUYOUT) {
+                        // Audit L11: a bid at or above the buy-now price buys the auction at that price.
+                        runBuyout(payload.auctionId(), player, true);
+                        return;
+                    }
+
+                    if (!bid.placed()) {
                         // Mirrors the order of the checks in placeBid.
                         explainAuctionFailure(player, payload.auctionId(), (fresh, balance) -> {
                             if (fresh == null || fresh.expiresAt() <= System.currentTimeMillis() / 1000L) {
@@ -287,13 +282,13 @@ public final class AuctionNetworking {
                     EcoNotices.toast(player, Severity.INFO, "economy_ld.screen.auction.toast.bid_placed",
                             EcoNotices.money(bidAmount), itemName);
 
-                    if (result.current() != null && result.current().bidderUuid() != null
-                            && !result.current().bidderUuid().equals(player.getUUID())) {
-                        ServerPlayer outbid = player.server.getPlayerList().getPlayer(result.current().bidderUuid());
+                    UUID previousBidder = bid.previousBidder();
+                    if (previousBidder != null && !previousBidder.equals(player.getUUID())) {
+                        ServerPlayer outbid = player.server.getPlayerList().getPlayer(previousBidder);
                         if (outbid != null) {
                             // The outbid player got their previous bid back, not the new one.
                             EcoNotices.toastAndChat(outbid, Severity.WARNING, "economy_ld.screen.auction.toast.outbid",
-                                    itemName, EcoNotices.money(result.current().currentBid()));
+                                    itemName, EcoNotices.money(bid.refunded()));
                         }
                     }
 
@@ -302,41 +297,41 @@ public final class AuctionNetworking {
     }
 
     private static void handleBuyout(BuyoutAuctionC2SPacket payload, ServerPlayer player) {
+        runBuyout(payload.auctionId(), player, false);
+    }
+
+    /**
+     * Buys the auction at its buyout price. {@code fromBid}: the player sent a bid at or above the buyout price,
+     * which is settled here instead (audit L11); the toast says so.
+     */
+    private static void runBuyout(UUID auctionId, ServerPlayer player, boolean fromBid) {
         EconomyManager manager = EconomyManager.getInstance();
         int taxPercent = manager.getAuctionConfig_serverTaxPercent();
+        // The snapshot only names the item; the seller, the price and the refunded bidder come from the
+        // buyout's own transaction.
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenCompose(auctions -> {
-                    AuctionRecord current = auctions.stream()
-                            .filter(auction -> auction.id().equals(payload.auctionId()))
-                            .findFirst()
-                            .orElse(null);
-                    // The DB doesn't stop sellers from buying their own auction; the client already does.
-                    if (current != null && player.getUUID().equals(current.sellerUuid())) {
-                        return java.util.concurrent.CompletableFuture.completedFuture(new BuyoutResult(current, false, true));
-                    }
-                    return manager.buyout(
-                            payload.auctionId(),
-                            player.getUUID(),
-                            player.getName().getString(),
-                            taxPercent
-                    ).thenApply(success -> new BuyoutResult(current, Boolean.TRUE.equals(success), false));
+                    AuctionRecord current = find(auctions, auctionId);
+                    return manager.buyout(auctionId, player.getUUID(), player.getName().getString(), taxPercent)
+                            .thenApply(result -> new BuyoutResult(current, result));
                 })
-                .whenComplete((result, error) -> player.server.execute(() -> {
-                    if (error != null || result == null) {
-                        EconomyLdMod.LOGGER.warn("Failed to buyout auction {}", payload.auctionId(), error);
+                .whenComplete((result, error) -> EconomyManager.onServer(player.server, () -> {
+                    if (error != null || result == null || result.result() == null) {
+                        EconomyLdMod.LOGGER.warn("Failed to buyout auction {}", auctionId, error);
                         playFail(player);
                         EcoNotices.failed(player);
                         return;
                     }
-                    if (result.ownAuction()) {
+                    AuctionBuyoutResult bought = result.result();
+                    if (bought.outcome() == AuctionBuyoutResult.Outcome.OWN_AUCTION) {
                         playFail(player);
                         EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.own_auction");
                         return;
                     }
 
-                    if (!result.success()) {
+                    if (!bought.bought()) {
                         // Mirrors the order of the checks in buyout.
-                        explainAuctionFailure(player, payload.auctionId(), (fresh, balance) -> {
+                        explainAuctionFailure(player, auctionId, (fresh, balance) -> {
                             if (fresh == null || !fresh.buyoutAvailable()
                                     || fresh.expiresAt() <= System.currentTimeMillis() / 1000L) {
                                 EcoNotices.toast(player, Severity.ERROR, "economy_ld.screen.auction.toast.ended");
@@ -353,36 +348,40 @@ public final class AuctionNetworking {
                     AuctionRecord current = result.current();
                     Component itemName = itemName(current);
                     int quantity = current == null ? 1 : current.quantity();
-                    long buyoutPrice = current == null || current.buyoutPrice() == null ? 0L : current.buyoutPrice();
+                    long buyoutPrice = bought.price();
 
                     playSuccess(player);
-                    EcoNotices.toast(player, Severity.SUCCESS, "economy_ld.screen.auction.toast.bought",
-                            EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice));
+                    if (fromBid) {
+                        EcoNotices.toast(player, Severity.SUCCESS,
+                                Component.translatable("economy_ld.screen.auction.toast.bought.title"),
+                                Component.translatable("economy_ld.screen.auction.toast.bought.body_from_bid",
+                                        EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice)));
+                    } else {
+                        EcoNotices.toast(player, Severity.SUCCESS, "economy_ld.screen.auction.toast.bought",
+                                EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice));
+                    }
                     syncAuctionsToAll(player.server);
 
-                    if (current != null && current.sellerUuid() != null) {
-                        ServerPlayer sellerOnline = player.server.getPlayerList().getPlayer(current.sellerUuid());
-                        if (sellerOnline != null && !sellerOnline.getUUID().equals(player.getUUID())) {
-                            // Same math as buyout; the payout goes straight to the wallet, not to mail.
-                            long tax = (buyoutPrice * Math.max(0, Math.min(100, taxPercent))) / 100L;
-                            long payout = Math.max(0L, buyoutPrice - tax);
+                    if (bought.sellerUuid() != null && !bought.sellerUuid().equals(player.getUUID())) {
+                        ServerPlayer sellerOnline = player.server.getPlayerList().getPlayer(bought.sellerUuid());
+                        if (sellerOnline != null) {
+                            // The payout goes straight to the wallet, not to mail.
                             EcoNotices.toastAndChat(sellerOnline, Severity.SUCCESS, "economy_ld.screen.auction.toast.sold",
-                                    EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice), EcoNotices.money(payout));
+                                    EcoNotices.count(quantity), itemName, EcoNotices.money(buyoutPrice),
+                                    EcoNotices.money(bought.sellerPayout()));
                         }
                     }
 
-                    if (current != null && current.bidderUuid() != null) {
-                        UUID prevBidder = current.bidderUuid();
-                        if (!prevBidder.equals(player.getUUID())) {
-                            ServerPlayer prevBidderOnline = player.server.getPlayerList().getPlayer(prevBidder);
-                            if (prevBidderOnline != null) {
-                                EcoNotices.toastAndChat(prevBidderOnline, Severity.WARNING,
-                                        Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.title"),
-                                        Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.body",
-                                                itemName, EcoNotices.money(current.currentBid())),
-                                        Component.translatable("economy_ld.auction.outbid.buyout",
-                                                itemName, CurrencyFormatter.format(current.currentBid())));
-                            }
+                    UUID prevBidder = bought.previousBidder();
+                    if (prevBidder != null && !prevBidder.equals(player.getUUID())) {
+                        ServerPlayer prevBidderOnline = player.server.getPlayerList().getPlayer(prevBidder);
+                        if (prevBidderOnline != null) {
+                            EcoNotices.toastAndChat(prevBidderOnline, Severity.WARNING,
+                                    Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.title"),
+                                    Component.translatable("economy_ld.screen.auction.toast.outbid_buyout.body",
+                                            itemName, EcoNotices.money(bought.refunded())),
+                                    Component.translatable("economy_ld.auction.outbid.buyout",
+                                            itemName, CurrencyFormatter.format(bought.refunded())));
                         }
                     }
                 }));
@@ -390,24 +389,23 @@ public final class AuctionNetworking {
 
     private static void handleCancel(CancelAuctionC2SPacket payload, ServerPlayer player) {
         EconomyManager manager = EconomyManager.getInstance();
+        // Checked on the server thread, not on the database thread (audit L10).
+        boolean admin = net.ledok.economy_ld.util.PermissionHelper.check(player, "economy_ld.admin.auction_cancel", 2);
         manager.getActiveAuctions(player.server.registryAccess())
                 .thenCompose(auctions -> {
-                    AuctionRecord current = auctions.stream()
-                            .filter(auction -> auction.id().equals(payload.auctionId()))
-                            .findFirst()
-                            .orElse(null);
+                    AuctionRecord current = find(auctions, payload.auctionId());
 
                     if (current == null) {
                         return java.util.concurrent.CompletableFuture.completedFuture(new CancelResult(null, false, false));
                     }
-                    boolean allowed = net.ledok.economy_ld.util.PermissionHelper.check(player, "economy_ld.admin.auction_cancel", 2) || current.sellerUuid().equals(player.getUUID());
+                    boolean allowed = admin || current.sellerUuid().equals(player.getUUID());
                     if (!allowed) {
                         return java.util.concurrent.CompletableFuture.completedFuture(new CancelResult(current, false, true));
                     }
                     return manager.cancelAuction(payload.auctionId(), player.getUUID())
                             .thenApply(success -> new CancelResult(current, Boolean.TRUE.equals(success), false));
                 })
-                .whenComplete((result, error) -> player.server.execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(player.server, () -> {
                     if (error != null || result == null) {
                         EconomyLdMod.LOGGER.warn("Failed to cancel auction {}", payload.auctionId(), error);
                         playFail(player);
@@ -464,7 +462,7 @@ public final class AuctionNetworking {
                                 .filter(auction -> auction.id().equals(auctionId))
                                 .findFirst()
                                 .orElse(null), balance == null ? 0L : balance))
-                .whenComplete((context, error) -> player.server.execute(() -> {
+                .whenComplete((context, error) -> EconomyManager.onServer(player.server, () -> {
                     playFail(player);
                     if (error != null || context == null) {
                         EconomyLdMod.LOGGER.warn("Failed to look up why auction action on {} failed", auctionId, error);
@@ -473,6 +471,10 @@ public final class AuctionNetworking {
                     }
                     classify.accept(context.fresh(), context.balance());
                 }));
+    }
+
+    private static @Nullable AuctionRecord find(List<AuctionRecord> auctions, UUID auctionId) {
+        return auctions.stream().filter(auction -> auction.id().equals(auctionId)).findFirst().orElse(null);
     }
 
     private static Component itemName(@Nullable AuctionRecord auction) {
@@ -497,10 +499,10 @@ public final class AuctionNetworking {
     private record PlaceAuctionResult(boolean success, boolean limitReached, int limit) {
     }
 
-    private record BidResult(AuctionRecord current, boolean success) {
+    private record BidResult(@Nullable AuctionRecord current, AuctionBidResult result) {
     }
 
-    private record BuyoutResult(AuctionRecord current, boolean success, boolean ownAuction) {
+    private record BuyoutResult(@Nullable AuctionRecord current, AuctionBuyoutResult result) {
     }
 
     private record CancelResult(AuctionRecord current, boolean success, boolean forbidden) {

@@ -37,6 +37,9 @@ public final class PayCommand {
             source.sendFailure(Component.translatable("economy_ld.command.pay.players_only"));
             return 0;
         }
+        if (!EconomyManager.getInstance().acceptsActionFrom(sender)) {
+            return 0; // audit L3: the server is stopping
+        }
 
         ServerPlayer onlineTarget = source.getServer().getPlayerList().getPlayers().stream()
                 .filter(player -> player.getName().getString().equalsIgnoreCase(targetName))
@@ -58,7 +61,7 @@ public final class PayCommand {
         }
         EconomyManager.getInstance()
                 .transfer(sender.getUUID(), sender.getName().getString(), target.getUUID(), target.getName().getString(), amount)
-                .whenComplete((success, error) -> source.getServer().execute(() -> {
+                .whenComplete((success, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.pay.error", errorMessage(error)));
                         return;
@@ -116,7 +119,7 @@ public final class PayCommand {
                                         });
                             });
                 })
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         source.sendFailure(Component.translatable("economy_ld.command.pay.error", errorMessage(error)));
                         return;

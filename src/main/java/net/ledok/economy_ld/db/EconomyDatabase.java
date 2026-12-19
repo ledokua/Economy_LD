@@ -1,5 +1,7 @@
 package net.ledok.economy_ld.db;
 
+import net.ledok.economy_ld.auction.AuctionBidResult;
+import net.ledok.economy_ld.auction.AuctionBuyoutResult;
 import net.ledok.economy_ld.auction.AuctionRecord;
 import net.ledok.economy_ld.shop.ShopRecord;
 import net.ledok.economy_ld.shop.ShopListing;
@@ -40,13 +42,22 @@ public interface EconomyDatabase {
 
     CompletableFuture<Void> addBalance(UUID uuid, String username, long delta);
 
+    /**
+     * Adds {@code delta} only when the balance stays within {@link #MAX_BALANCE}; false (nothing changed) when it
+     * wouldn't — for admin gives, which refuse instead of clamping (audit L8).
+     */
+    CompletableFuture<Boolean> addBalanceWithinCap(UUID uuid, String username, long delta);
+
     /** Atomically takes {@code amount} if the balance covers it; returns false otherwise. */
     CompletableFuture<Boolean> takeBalance(UUID uuid, String username, long amount);
 
     /** A wallet's balance without creating or touching the wallet row (0 when there is none): a read-only query. */
     CompletableFuture<Long> peekBalance(UUID uuid);
 
-    /** {@link #addBalance} plus its {@code transactions} row (from: none, to: the player), in one transaction. */
+    /**
+     * {@link #addBalance} plus its {@code transactions} row (from: none, to: the player), in one transaction. The row
+     * records the amount actually credited: less than {@code delta} when the wallet hit {@link #MAX_BALANCE}.
+     */
     CompletableFuture<Void> addBalanceLogged(UUID uuid, String username, long delta, String type, String note);
 
     /**
@@ -157,12 +168,17 @@ public interface EconomyDatabase {
     /**
      * Places a bid, escrowing the amount and refunding the previous bidder. If fewer than
      * {@code antiSnipeWindowSeconds} remain, the auction is extended to {@code antiSnipeExtensionSeconds}
-     * from now so last-second bids can be answered.
+     * from now so last-second bids can be answered. With {@code settleAtBuyout}, a bid at or above a buy-now price
+     * that is still available changes nothing and returns {@code REACHES_BUYOUT}: the caller runs {@link #buyout}.
+     * The previous bidder and the refund are read in the same transaction (audit L11).
      */
-    CompletableFuture<Boolean> placeBid(UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount,
-                                        long antiSnipeWindowSeconds, long antiSnipeExtensionSeconds);
+    CompletableFuture<AuctionBidResult> placeBid(
+            UUID auctionId, UUID bidderUuid, String bidderName, long bidAmount,
+            long antiSnipeWindowSeconds, long antiSnipeExtensionSeconds, boolean settleAtBuyout);
 
-    CompletableFuture<Boolean> buyout(UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent);
+    /** Buys the auction at its buyout price; the seller, payout and refunded bidder come from the same transaction. */
+    CompletableFuture<AuctionBuyoutResult> buyout(
+            UUID auctionId, UUID buyerUuid, String buyerName, int serverTaxPercent);
 
     CompletableFuture<Boolean> cancelAuction(UUID auctionId, UUID requesterUuid);
 

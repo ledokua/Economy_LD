@@ -35,7 +35,7 @@ public final class BalanceCommand {
         }
 
         EconomyManager.getInstance().getBalance(player.getUUID(), player.getName().getString())
-                .whenComplete((balance, error) -> source.getServer().execute(() -> {
+                .whenComplete((balance, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.balance.error"));
                         return;
@@ -47,7 +47,7 @@ public final class BalanceCommand {
 
     private static int executeOther(CommandSourceStack source, ServerPlayer target) {
         EconomyManager.getInstance().getBalance(target.getUUID(), target.getName().getString())
-                .whenComplete((balance, error) -> source.getServer().execute(() -> {
+                .whenComplete((balance, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.balance.error.other", target.getName().getString()));
                         return;

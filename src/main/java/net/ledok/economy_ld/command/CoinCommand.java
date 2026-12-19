@@ -54,6 +54,10 @@ public final class CoinCommand {
             source.sendFailure(Component.translatable("economy_ld.command.coins.players_only"));
             return 0;
         }
+        if (!net.ledok.economy_ld.manager.EconomyManager.getInstance().isAcceptingActions()) {
+            source.sendFailure(Component.translatable("economy_ld.toast.stopping.body"));
+            return 0;
+        }
         if (player.isCreative()) {
             source.sendFailure(Component.translatable("economy_ld.coin.toast.creative.body"));
             return 0;

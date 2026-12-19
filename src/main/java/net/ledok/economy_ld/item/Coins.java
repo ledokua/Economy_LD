@@ -36,7 +36,9 @@ public final class Coins {
     }
 
     public enum WithdrawResult {
-        STARTED, NO_SPACE
+        STARTED, NO_SPACE,
+        /** The server is stopping (or no database is open): nothing happened, and the player was told. */
+        UNAVAILABLE
     }
 
     /** What these coins are worth together. */
@@ -96,6 +98,9 @@ public final class Coins {
      * Tells the player why and returns false.
      */
     public static boolean canDeposit(ServerPlayer player) {
+        if (!EconomyManager.getInstance().acceptsActionFrom(player)) {
+            return false;
+        }
         if (player.isCreative()) {
             EcoNotices.toast(player, Severity.WARNING, "economy_ld.coin.toast.creative");
             return false;
@@ -149,7 +154,7 @@ public final class Coins {
         String name = player.getName().getString();
         manager.give(uuid, name, total)
                 .thenCompose(v -> log("COIN_DEPOSIT", null, uuid, total, taken.size() + " stacks"))
-                .whenComplete((v, error) -> server.execute(() -> {
+                .whenComplete((v, error) -> EconomyManager.onServer(server, () -> {
                     if (error != null) {
                         EconomyLdMod.LOGGER.error("Coin deposit of {} for {} failed, returning the coins", total, name, error);
                         returnCoins(server, uuid, name, taken);
@@ -226,10 +231,13 @@ public final class Coins {
     public static WithdrawResult withdraw(ServerPlayer player, Map<CoinItem, Long> coins,
                                           BiConsumer<Boolean, Throwable> onDone) {
         long amount = valueOf(coins);
+        EconomyManager manager = EconomyManager.getInstance();
+        if (!manager.acceptsActionFrom(player)) {
+            return WithdrawResult.UNAVAILABLE;
+        }
         if (!fits(player.getInventory(), coins)) {
             return WithdrawResult.NO_SPACE;
         }
-        EconomyManager manager = EconomyManager.getInstance();
         MinecraftServer server = player.server;
         UUID uuid = player.getUUID();
         String name = player.getName().getString();
@@ -237,7 +245,7 @@ public final class Coins {
                 .thenCompose(taken -> Boolean.TRUE.equals(taken)
                         ? log("COIN_WITHDRAW", uuid, null, amount, coinCount(coins) + " coins").thenApply(v -> true)
                         : CompletableFuture.completedFuture(false))
-                .whenComplete((taken, error) -> server.execute(() -> {
+                .whenComplete((taken, error) -> EconomyManager.onServer(server, () -> {
                     if (error == null && Boolean.TRUE.equals(taken)) {
                         ServerPlayer online = live(server, uuid);
                         if (online == null) {

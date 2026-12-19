@@ -13,10 +13,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseEntityBlock;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.SimpleMenuProvider;
 import net.minecraft.world.phys.BlockHitResult;
-import net.ledok.economy_ld.network.ShopNetworking;
-import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
 
 import java.util.UUID;
 
@@ -45,8 +42,7 @@ public class AdminShopBlock extends ShopBlock {
             ensureShopRecord(level, pos, shopBe, serverPlayer, true, false);
             UUID shopId = shopBe.getShopId();
             boolean isAdminShop = shopBe.isAdminShop();
-            boolean ownerOrOperator = PermissionHelper.check(serverPlayer, "economy_ld.admin.shop.manage", 2)
-                    && EconomyManager.getInstance().isAdminModeActive(serverPlayer.getUUID());
+            boolean ownerOrOperator = canManage(serverPlayer, shopBe);
             if (shopId == null) {
                 return InteractionResult.CONSUME;
             }
@@ -58,12 +54,7 @@ public class AdminShopBlock extends ShopBlock {
                     level.dimension().location(),
                     pos
             );
-            BlockPos menuPos = pos.immutable();
-            serverPlayer.openMenu(new SimpleMenuProvider(
-                    (syncId, inventory, p) -> new ShopBrowseScreenHandler(syncId, inventory, shopId, isAdminShop, ownerOrOperator, menuPos),
-                    Component.empty()
-            ));
-            ShopNetworking.syncShop(serverPlayer, shopId, isAdminShop, ownerOrOperator);
+            openShopMenu(serverPlayer, shopId, isAdminShop, ownerOrOperator, pos);
         }
         return InteractionResult.CONSUME;
     }

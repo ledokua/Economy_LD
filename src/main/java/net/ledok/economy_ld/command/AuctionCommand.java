@@ -16,12 +16,15 @@ import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 
 public final class AuctionCommand {
     private static final SuggestionProvider<CommandSourceStack> KNOWN_PLAYERS = CommandSuggestions.KNOWN_PLAYERS;
+    /** Shortest id prefix {@code /ah cancel} accepts; {@code /ah list} shows 8 characters. */
+    private static final int MIN_CANCEL_PREFIX = 4;
 
     private AuctionCommand() {
     }
@@ -116,7 +119,7 @@ public final class AuctionCommand {
         }
 
         EconomyManager.getInstance().getPlayerAuctions(player.getUUID(), source.getServer().registryAccess())
-                .whenComplete((auctions, error) -> source.getServer().execute(() -> {
+                .whenComplete((auctions, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.ah.list.error"));
                         return;
@@ -152,7 +155,7 @@ public final class AuctionCommand {
         }
 
         EconomyManager.getInstance().getPlayerBids(player.getUUID(), source.getServer().registryAccess())
-                .whenComplete((auctions, error) -> source.getServer().execute(() -> {
+                .whenComplete((auctions, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
                         source.sendFailure(Component.translatable("economy_ld.command.ah.bids.error"));
                         return;
@@ -177,6 +180,18 @@ public final class AuctionCommand {
         return 1;
     }
 
+    /** Whether {@code id} is a whole auction id (a UUID): it then matches that auction exactly, not as a prefix. */
+    private static boolean isFullId(String id) {
+        if (id.length() != 36) {
+            return false;
+        }
+        try {
+            return java.util.UUID.fromString(id).toString().equals(id);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private static int cancelAuctionByPrefix(CommandSourceStack source, String idPrefixRaw) {
         ServerPlayer player;
         try {
@@ -185,29 +200,50 @@ public final class AuctionCommand {
             source.sendFailure(Component.translatable("economy_ld.command.ah.cancel.players_only"));
             return 0;
         }
+        if (!net.ledok.economy_ld.manager.EconomyManager.getInstance().acceptsActionFrom(player)) {
+            return 0; // audit L3: the server is stopping
+        }
         String idPrefix = idPrefixRaw.toLowerCase(Locale.ROOT);
+        boolean fullId = isFullId(idPrefix);
+        // Audit L10: a one-character prefix matched whatever came first; ask for enough of the id to mean one.
+        if (!fullId && idPrefix.length() < MIN_CANCEL_PREFIX) {
+            source.sendFailure(Component.translatable("economy_ld.command.ah.cancel.prefix_too_short", MIN_CANCEL_PREFIX));
+            return 0;
+        }
+        // Checked here on the server thread, not on the database thread.
+        boolean admin = PermissionHelper.check(player, "economy_ld.admin.auction_cancel", 2);
+        java.util.UUID caller = player.getUUID();
         EconomyManager.getInstance().getActiveAuctions(source.getServer().registryAccess())
                 .thenCompose(auctions -> {
-                    AuctionRecord match = auctions.stream()
-                            .filter(a -> a.id().toString().startsWith(idPrefix))
-                            .findFirst()
-                            .orElse(null);
-                    if (match == null) {
-                        return CompletableFuture.completedFuture(new CancelCommandResult(null, false, false));
+                    List<AuctionRecord> matching = auctions.stream()
+                            .filter(a -> fullId ? a.id().toString().equals(idPrefix) : a.id().toString().startsWith(idPrefix))
+                            .toList();
+                    // Players match only their own auctions; admins match every auction.
+                    List<AuctionRecord> mine = admin ? matching
+                            : matching.stream().filter(a -> caller.equals(a.sellerUuid())).toList();
+                    if (mine.isEmpty()) {
+                        return CompletableFuture.completedFuture(
+                                new CancelCommandResult(null, false, !matching.isEmpty(), 0));
                     }
-                    if (!PermissionHelper.check(player, "economy_ld.admin.auction_cancel", 2) && !match.sellerUuid().equals(player.getUUID())) {
-                        return CompletableFuture.completedFuture(new CancelCommandResult(match, false, true));
+                    if (mine.size() > 1) {
+                        return CompletableFuture.completedFuture(new CancelCommandResult(null, false, false, mine.size()));
                     }
-                    return EconomyManager.getInstance().cancelAuction(match.id(), player.getUUID())
-                            .thenApply(success -> new CancelCommandResult(match, Boolean.TRUE.equals(success), false));
+                    AuctionRecord match = mine.get(0);
+                    return EconomyManager.getInstance().cancelAuction(match.id(), caller)
+                            .thenApply(success -> new CancelCommandResult(match, Boolean.TRUE.equals(success), false, 1));
                 })
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         source.sendFailure(Component.translatable("economy_ld.command.ah.cancel.error", errorMessage(error)));
                         return;
                     }
                     if (result.forbidden()) {
                         source.sendFailure(Component.translatable("economy_ld.command.ah.cancel.own_only"));
+                        return;
+                    }
+                    if (result.matches() > 1) {
+                        source.sendFailure(Component.translatable("economy_ld.command.ah.cancel.ambiguous",
+                                result.matches(), idPrefixRaw));
                         return;
                     }
                     if (result.auction() == null) {
@@ -233,7 +269,7 @@ public final class AuctionCommand {
                         .thenCompose(newBonus -> EconomyManager.getInstance()
                                 .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, newBonus, effective))))
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.add.error");
                         return;
@@ -254,7 +290,7 @@ public final class AuctionCommand {
                         .thenCompose(newBonus -> EconomyManager.getInstance()
                                 .getEffectiveListingLimit(target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, newBonus, effective))))
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.remove.error");
                         return;
@@ -275,7 +311,7 @@ public final class AuctionCommand {
                         .thenCompose(v -> EconomyManager.getInstance().getEffectiveListingLimit(
                                 target.uuid(), EconomyManager.getInstance().baseListingLimit(target.uuid()))
                                 .thenApply(effective -> new BonusResult(target, Math.max(0, amount), effective))))
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.set.error");
                         return;
@@ -300,7 +336,7 @@ public final class AuctionCommand {
                                     (bonus, effective) -> new BonusResult(target, bonus, effective)
                             );
                 })
-                .whenComplete((result, error) -> source.getServer().execute(() -> {
+                .whenComplete((result, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null || result == null) {
                         KnownPlayers.sendFailure(source, error, playerName, "economy_ld.command.ah.bonus.get.error");
                         return;
@@ -332,7 +368,8 @@ public final class AuctionCommand {
         return error == null ? "unknown error" : error.getMessage();
     }
 
-    private record CancelCommandResult(AuctionRecord auction, boolean success, boolean forbidden) {
+    /** {@code matches}: how many of the caller's auctions (every auction for an admin) the id matched. */
+    private record CancelCommandResult(AuctionRecord auction, boolean success, boolean forbidden, int matches) {
     }
 
     private record BonusResult(KnownPlayers.Resolved player, int bonus, int effectiveLimit) {

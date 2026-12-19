@@ -118,6 +118,42 @@ public final class InventoryOps {
         return dropped;
     }
 
+    /**
+     * Gives items without ever dropping them: what fits goes into the live player's inventory, the rest (or
+     * everything, when they are offline or dead) is mailed. For deliveries that can be far larger than an
+     * inventory, such as bulk shop buys and returned shop stock (audit L12).
+     *
+     * @return the number of items mailed (0 when everything fit)
+     */
+    public static long giveOrMailOverflow(MinecraftServer server, UUID playerUuid, ItemStack template, long totalAmount) {
+        if (totalAmount <= 0 || template.isEmpty()) {
+            return 0L;
+        }
+        long remaining = totalAmount;
+        ServerPlayer live = server.getPlayerList().getPlayer(playerUuid);
+        if (live != null && live.isAlive() && !live.hasDisconnected()) {
+            int maxStack = Math.max(1, template.getMaxStackSize());
+            while (remaining > 0) {
+                int count = (int) Math.min(remaining, maxStack);
+                ItemStack give = template.copyWithCount(count);
+                live.getInventory().add(give);
+                // Inventory.add leaves the remainder in the stack; once something is left, nothing more fits.
+                remaining -= count - give.getCount();
+                if (!give.isEmpty()) {
+                    break;
+                }
+            }
+            live.inventoryMenu.sendAllDataToRemote();
+        }
+        long mailed = remaining;
+        while (remaining > 0) {
+            int count = (int) Math.min(remaining, Integer.MAX_VALUE);
+            EconomyManager.getInstance().deliverItem(playerUuid, template, count, UNDELIVERED_REASON);
+            remaining -= count;
+        }
+        return mailed;
+    }
+
     /** Mail reason for items a player was owed but could not be handed, see {@link #giveOrMail}. */
     public static final String UNDELIVERED_REASON = "UNDELIVERED_ITEMS";
 

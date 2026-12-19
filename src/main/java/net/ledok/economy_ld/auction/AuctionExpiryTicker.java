@@ -26,9 +26,13 @@ public class AuctionExpiryTicker {
             EconomyManager.getInstance().processExpiredAuctions(
                     EconomyManager.getInstance().getAuctionConfig_serverTaxPercent(),
                     server.registryAccess()
-            ).thenAccept(affectedUuids -> server.execute(() -> {
+            ).thenAccept(affectedUuids -> EconomyManager.onServer(server, () -> {
                 // Results (returned items, payouts, won items) are mailed; Eden_LD's Mail tab tells the players.
                 expiryFailing = false;
+                // Audit L11: settled auctions must leave the open screens, which otherwise kept showing them.
+                if (affectedUuids != null && !affectedUuids.isEmpty()) {
+                    AuctionNetworking.syncAuctionsToAll(server);
+                }
             })).exceptionally(e -> {
                 if (!expiryFailing) {
                     expiryFailing = true;

@@ -26,7 +26,6 @@ import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.ItemStack;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.Locale;
 import java.util.Map;
@@ -148,9 +147,16 @@ public class MoneyBagScreen extends CanvasScreen {
         }
     }
 
+    /** The inventory key closes it, like a container screen, whatever that key is bound to. */
     @Override
-    protected boolean onCanvasKeyPressed(int key, int modifiers) {
-        if (key == GLFW.GLFW_KEY_E) { onClose(); return true; }
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (super.keyPressed(keyCode, scanCode, modifiers)) {
+            return true;
+        }
+        if (minecraft != null && minecraft.options.keyInventory.matches(keyCode, scanCode)) {
+            onClose();
+            return true;
+        }
         return false;
     }
 }

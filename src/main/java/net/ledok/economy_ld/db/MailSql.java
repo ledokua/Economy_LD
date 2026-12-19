@@ -10,7 +10,10 @@ import net.ledok.economy_ld.mail.MailKind;
 import net.ledok.economy_ld.mail.MailNotifier;
 import net.ledok.economy_ld.mail.MailReasons;
 import net.ledok.economy_ld.mail.SentMail;
+import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.util.ItemStackSerializationUtil;
+import net.ledok.economy_ld.util.ServerRegistryAccess;
+import net.minecraft.core.HolderLookup;
 import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.Nullable;
 
@@ -50,13 +53,31 @@ public final class MailSql {
         systemExpirySeconds = Math.max(1, days) * 86_400L;
     }
 
+    /**
+     * A player's visible mail: their own status rows plus mail to all players, unexpired and not deleted by them.
+     * The candidate ids come from two indexed lookups (mail_status by player, mail by audience and expiry) instead of
+     * a walk over every unexpired mail on the server with the player filter in the join (audit L13). Bind with
+     * {@link #bindVisible}: player, now, player, now.
+     */
     private static final String VISIBLE = """
-            FROM mail m
+            FROM (SELECT mail_id AS id FROM mail_status WHERE player_uuid = ?
+                  UNION
+                  SELECT id FROM mail WHERE audience = 'all' AND expires_at >= ?) v
+            JOIN mail m ON m.id = v.id
             LEFT JOIN mail_status s ON s.mail_id = m.id AND s.player_uuid = ?
             WHERE m.expires_at >= ?
               AND s.deleted_at IS NULL
-              AND (m.audience = 'all' OR s.player_uuid IS NOT NULL)
             """;
+
+    /** Binds {@link #VISIBLE}'s parameters from index 1; returns the next free index. */
+    private static int bindVisible(PreparedStatement ps, UUID player) throws SQLException {
+        long now = now();
+        ps.setString(1, player.toString());
+        ps.setLong(2, now);
+        ps.setString(3, player.toString());
+        ps.setLong(4, now);
+        return 5;
+    }
 
     private MailSql() {
     }
@@ -98,6 +119,8 @@ public final class MailSql {
                 """);
         statement.executeUpdate("CREATE INDEX IF NOT EXISTS mail_status_player ON mail_status (player_uuid)");
         statement.executeUpdate("CREATE INDEX IF NOT EXISTS mail_expires ON mail (expires_at)");
+        // Mail to all players, for the inbox queries (audit L13).
+        statement.executeUpdate("CREATE INDEX IF NOT EXISTS mail_audience_expires ON mail (audience, expires_at)");
         // The inbox this replaces (no migration: nothing was published).
         statement.executeUpdate("DROP TABLE IF EXISTS pending_deliveries");
     }
@@ -170,20 +193,92 @@ public final class MailSql {
         return id;
     }
 
-    /** An automatic mail for one delivery reason (auction results inside their transaction). */
+    /**
+     * An automatic mail for one delivery reason (auction results inside their transaction). Throws
+     * {@link UnreadableItemException} when {@code itemNbt} can't be read, so the caller's transaction rolls back
+     * instead of settling without the item (audit L5).
+     */
     static void insertSystem(Connection conn, UUID player, String reason, @Nullable String itemNbt, int quantity,
                              long coins) throws SQLException {
+        ItemStack stack = null;
+        if (itemNbt != null && !itemNbt.isBlank()) {
+            stack = decodeStored(itemNbt, ServerRegistryAccess.require(), "item for " + reason + " to " + player);
+            if (stack == null) {
+                throw new UnreadableItemException("Stored item can't be read (" + reason + " to " + player + ")");
+            }
+        }
+        insertSystemDecoded(conn, player, reason, stack, quantity, coins);
+    }
+
+    /** As {@link #insertSystem(Connection, UUID, String, String, int, long)}, with the item already decoded (or null). */
+    static void insertSystemDecoded(Connection conn, UUID player, String reason, @Nullable ItemStack stack, int quantity,
+                                    long coins) throws SQLException {
         MailDraft.Builder builder = MailDraft.builder(MailReasons.kind(reason), MailReasons.content(reason))
                 .sender(MailReasons.sender(reason), null)
                 .coins(coins)
                 .to(player);
-        if (itemNbt != null) {
-            ItemStack stack = ItemStackSerializationUtil.fromBase64(itemNbt);
-            if (stack != null && !stack.isEmpty()) {
-                builder.item(new MailAttachment(stack, Math.max(1, quantity)));
-            }
+        if (stack != null && !stack.isEmpty()) {
+            builder.item(new MailAttachment(stack, Math.max(1, quantity)));
         }
         insert(conn, builder.build());
+    }
+
+    // ---------------------------------------------------------------- unreadable stored items (audit L5)
+
+    /** A stored item that decodes to nothing (its mod was removed) or fails to decode. */
+    static final class UnreadableItemException extends SQLException {
+        UnreadableItemException(String message) {
+            super(message);
+        }
+    }
+
+    /** Rows already warned about, so a mailbox refresh or the expiry pass doesn't repeat the same line. */
+    private static final java.util.Set<String> WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Logs a warning about one stored row, once per row while the server runs. */
+    static void warnOnce(String key, String message, @Nullable Throwable error) {
+        if (WARNED.size() < 10_000 && WARNED.add(key)) {
+            if (error != null) {
+                EconomyLdMod.LOGGER.warn("{} — left in place", message, error);
+            } else {
+                EconomyLdMod.LOGGER.warn("{} — left in place", message);
+            }
+        }
+    }
+
+    /**
+     * Decodes a stored, non-blank item; null when it can't be read: it decodes to nothing (an item whose mod was
+     * removed) or throws (a corrupt row). Logged once per {@code row}.
+     */
+    static @Nullable ItemStack decodeStored(String encoded, HolderLookup.Provider registries, String row) {
+        if (encoded != null && UNREADABLE.contains(encoded)) {
+            return null;
+        }
+        try {
+            ItemStack stack = ItemStackSerializationUtil.fromBase64(encoded, registries);
+            if (stack != null && !stack.isEmpty()) {
+                return stack;
+            }
+            warnOnce(row, "Economy_LD: " + row + " holds an item that no longer exists (removed mod?)", null);
+        } catch (RuntimeException e) {
+            warnOnce(row, "Economy_LD: " + row + " holds an item that can't be decoded", e);
+        }
+        if (encoded != null && UNREADABLE.size() < 10_000) {
+            UNREADABLE.add(encoded);
+        }
+        return null;
+    }
+
+    /**
+     * Stored items already found unreadable while this server runs: not decoded again, so rows left in place don't
+     * make the game log "Tried to load invalid item" on every expiry pass or market refresh.
+     */
+    private static final java.util.Set<String> UNREADABLE = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /** Forgets unreadable items and logged rows: a new server (another world, other data packs) reads afresh. */
+    static void resetUnreadable() {
+        UNREADABLE.clear();
+        WARNED.clear();
     }
 
     // ---------------------------------------------------------------- reading
@@ -192,11 +287,13 @@ public final class MailSql {
         List<Mail> mails = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement("SELECT m.*, s.read_at, s.claimed_at " + VISIBLE
                 + " ORDER BY m.created_at DESC, m.id DESC")) {
-            ps.setString(1, player.toString());
-            ps.setLong(2, now());
+            bindVisible(ps, player);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    mails.add(readMail(rs, List.of()));
+                    Mail mail = readMailOrSkip(rs);
+                    if (mail != null) {
+                        mails.add(mail);
+                    }
                 }
             }
         }
@@ -204,25 +301,28 @@ public final class MailSql {
     }
 
     static Optional<Mail> get(Connection conn, UUID player, long mailId) throws SQLException {
+        return get(conn, player, mailId, new java.util.HashSet<>());
+    }
+
+    /** As {@link #get(Connection, UUID, long)}; adds the id to {@code unreadable} when one of its items can't be read. */
+    private static Optional<Mail> get(Connection conn, UUID player, long mailId, java.util.Set<Long> unreadable)
+            throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("SELECT m.*, s.read_at, s.claimed_at " + VISIBLE
                 + " AND m.id = ?")) {
-            ps.setString(1, player.toString());
-            ps.setLong(2, now());
-            ps.setLong(3, mailId);
+            ps.setLong(bindVisible(ps, player), mailId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return Optional.empty();
                 }
-                Mail mail = readMail(rs, List.of());
-                return Optional.of(withItems(conn, List.of(mail)).get(0));
+                Mail mail = readMailOrSkip(rs);
+                return mail == null ? Optional.empty() : Optional.of(withItems(conn, List.of(mail), unreadable).get(0));
             }
         }
     }
 
     static int countUnread(Connection conn, UUID player) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) " + VISIBLE + " AND s.read_at IS NULL")) {
-            ps.setString(1, player.toString());
-            ps.setLong(2, now());
+            bindVisible(ps, player);
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next() ? rs.getInt(1) : 0;
             }
@@ -239,11 +339,20 @@ public final class MailSql {
 
     /**
      * Marks a mail's items, coins and extras taken and pays the coins, in the caller's transaction. Empty
-     * when the mail is gone, already claimed, or carries nothing. The caller hands out the items and extras.
+     * when the mail is gone, already claimed, carries nothing, or holds an item that can't be read (then nothing is
+     * marked or paid). The caller hands out the items and extras.
      */
     static Optional<Mail> claim(Connection conn, UUID player, long mailId, CoinPayer payer) throws SQLException {
-        Optional<Mail> mail = get(conn, player, mailId);
+        java.util.Set<Long> unreadable = new java.util.HashSet<>();
+        Optional<Mail> mail = get(conn, player, mailId, unreadable);
         if (mail.isEmpty() || !mail.get().hasUnclaimed()) {
+            return Optional.empty();
+        }
+        if (unreadable.contains(mailId)) {
+            // An item can't be handed out (its mod is gone, or the row is corrupt): the mail stays unclaimed, coins
+            // included, so the items and coins move together if the item becomes readable again (audit L5).
+            warnOnce("claim mail #" + mailId + " " + player, "Economy_LD: mail #" + mailId + " can't be claimed by "
+                    + player + ": it holds an item that can't be read", null);
             return Optional.empty();
         }
         upsertStatus(conn, player, mailId, "read_at");
@@ -421,6 +530,16 @@ public final class MailSql {
         MailNotifier.markChanged(player);
     }
 
+    /** {@link #readMail} for one row of a player's mailbox; null (logged once) when the row can't be read. */
+    private static @Nullable Mail readMailOrSkip(ResultSet rs) throws SQLException {
+        try {
+            return readMail(rs, List.of());
+        } catch (RuntimeException e) {
+            warnOnce("mail row " + rs.getLong("id"), "Economy_LD: mail #" + rs.getLong("id") + " can't be read", e);
+            return null;
+        }
+    }
+
     private static Mail readMail(ResultSet rs, List<MailAttachment> items) throws SQLException {
         String senderUuid = rs.getString("sender_uuid");
         boolean read = hasColumn(rs, "read_at") && rs.getObject("read_at") != null;
@@ -442,23 +561,43 @@ public final class MailSql {
 
     /** The same mails with their items filled in (one query for all of them). */
     private static List<Mail> withItems(Connection conn, List<Mail> mails) throws SQLException {
+        return withItems(conn, mails, new java.util.HashSet<>());
+    }
+
+    /**
+     * As {@link #withItems(Connection, List)}; the ids of mails holding an item that can't be read are added to
+     * {@code unreadable} (audit L5). Such an item is left out of the mail as shown, logged once, and blocks the claim;
+     * one bad row never breaks the rest of the mailbox.
+     */
+    private static List<Mail> withItems(Connection conn, List<Mail> mails, java.util.Set<Long> unreadable)
+            throws SQLException {
         if (mails.isEmpty()) {
             return mails;
         }
+        HolderLookup.Provider registries = null;
         Map<Long, List<MailAttachment>> items = new HashMap<>();
         String marks = String.join(",", java.util.Collections.nCopies(mails.size(), "?"));
-        try (PreparedStatement ps = conn.prepareStatement("SELECT mail_id, item_nbt, count FROM mail_items WHERE mail_id IN ("
+        try (PreparedStatement ps = conn.prepareStatement("SELECT mail_id, slot, item_nbt, count FROM mail_items WHERE mail_id IN ("
                 + marks + ") ORDER BY mail_id, slot")) {
             for (int i = 0; i < mails.size(); i++) {
                 ps.setLong(i + 1, mails.get(i).id());
             }
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    ItemStack stack = ItemStackSerializationUtil.fromBase64(rs.getString("item_nbt"));
-                    if (stack != null && !stack.isEmpty()) {
-                        items.computeIfAbsent(rs.getLong("mail_id"), k -> new ArrayList<>())
-                                .add(new MailAttachment(stack, rs.getInt("count")));
+                    long mailId = rs.getLong("mail_id");
+                    String encoded = rs.getString("item_nbt");
+                    if (encoded == null || encoded.isBlank()) {
+                        continue;
                     }
+                    if (registries == null) {
+                        registries = ServerRegistryAccess.require();
+                    }
+                    ItemStack stack = decodeStored(encoded, registries, "mail #" + mailId + " slot " + rs.getInt("slot"));
+                    if (stack == null) {
+                        unreadable.add(mailId);
+                        continue;
+                    }
+                    items.computeIfAbsent(mailId, k -> new ArrayList<>()).add(new MailAttachment(stack, rs.getInt("count")));
                 }
             }
         }

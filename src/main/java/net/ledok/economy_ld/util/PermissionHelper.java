@@ -1,5 +1,7 @@
 package net.ledok.economy_ld.util;
 
+import net.ledok.economy_ld.manager.EconomyManager;
+
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
@@ -112,7 +114,7 @@ public final class PermissionHelper {
             return null;
         }
         try {
-            return Hook.permission(player.getUUID(), node);
+            return Hook.permission(player, node);
         } catch (Exception e) {
             // LuckPerms not fully initialized yet — fall back.
             return null;
@@ -121,14 +123,25 @@ public final class PermissionHelper {
 
     /** The only class touching LuckPerms types. */
     private static final class Hook {
-        static Boolean permission(UUID uuid, String node) {
-            net.luckperms.api.model.user.User user = net.luckperms.api.LuckPermsProvider.get()
-                    .getUserManager().getUser(uuid);
+        /**
+         * Checked in the player's current contexts (server, world, gamemode...), so nodes scoped with
+         * {@code server=} or {@code world=} apply where they should.
+         */
+        static Boolean permission(ServerPlayer player, String node) {
+            net.luckperms.api.LuckPerms luckPerms = net.luckperms.api.LuckPermsProvider.get();
+            net.luckperms.api.model.user.User user = luckPerms.getUserManager().getUser(player.getUUID());
             if (user == null) {
                 return null;
             }
-            net.luckperms.api.util.Tristate result = user.getCachedData().getPermissionData(
-                    net.luckperms.api.query.QueryOptions.defaultContextualOptions()).checkPermission(node);
+            net.luckperms.api.cacheddata.CachedPermissionData data;
+            try {
+                data = user.getCachedData().getPermissionData(luckPerms.getContextManager().getQueryOptions(player));
+            } catch (RuntimeException e) {
+                // The player isn't a subject LuckPerms knows here: the user's own contexts (or the
+                // server's static ones when LuckPerms has none for them).
+                data = user.getCachedData().getPermissionData();
+            }
+            net.luckperms.api.util.Tristate result = data.checkPermission(node);
             return result == net.luckperms.api.util.Tristate.UNDEFINED ? null : result.asBoolean();
         }
 
@@ -155,7 +168,7 @@ public final class PermissionHelper {
                         net.luckperms.api.event.user.UserDataRecalculateEvent.class,
                         event -> {
                             UUID uuid = event.getUser().getUniqueId();
-                            server.execute(() -> resendIfChanged(server, uuid));
+                            EconomyManager.onServer(server, () -> resendIfChanged(server, uuid));
                         });
             } catch (IllegalStateException e) {
                 // LuckPerms not enabled; command lists update on relog.

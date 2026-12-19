@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.0.12 — audit Low fixes
+
+Client and server must update together: the shop menu now carries its shop id when it opens.
+
+- **Shops** (L1, L2, L12, L15):
+  - Admin-shop and owner management rights are checked on every action, not only when the menu opens.
+  - RESTOCK and TAKE on an admin shop are refused with a toast.
+  - Bulk buys, TAKE, returned stock and refunds put what fits in the inventory and mail the rest instead of
+    dropping it.
+  - A new shop screen no longer shows the previous shop's listings first.
+  - Restock "All" counts only the 36 main slots.
+- **Auction house** (L10, L11, L15):
+  - `/ah cancel <id>` needs 4+ characters, matches only the caller's own auctions (any for staff) and refuses an
+    ambiguous id; the permission is checked before the database work (also for the GUI cancel).
+  - A bid at or above the buyout price is a buyout at the buyout price.
+  - Outbid, refunded and sold notices use the bidder and amounts read inside the transaction.
+  - Open auction screens are updated when auctions expire.
+  - The listing fee is unchanged (still on the start price; a balance choice left open).
+- **Shutdown** (L3): from SERVER_STOPPING new economy actions are refused with a toast, and the server waits up
+  to 15 s, while players are still online, for queued database work and its follow-ups (item hand-outs, refunds,
+  mail) to finish. Those follow-ups now run on the server thread: once the server is stopping, `server.execute`
+  runs a task inline on the calling thread, so every hop back from the database goes through
+  `EconomyManager.onServer`, which queues it for the drain. A broken config in single player falls back to
+  defaults with an error instead of crashing the game.
+- **Mail delivery** (L4): `deliverCurrency` / `deliverItem` return a future that fails when the mail isn't
+  stored, so the coin-return and FTB Quests fallbacks run.
+- **Unreadable items** (L5): a mail or expired auction holding an item that no longer decodes stays unclaimed or
+  unsettled and is logged; coins don't move without it. One bad row no longer breaks a mailbox or the expiry pass.
+- **Names** (L6): a name taken by a new player is released from the old wallet; lookups are case-insensitive
+  through a new index.
+- **LuckPerms** (L7): permission checks use the player's contexts, so `server=` / `world=` nodes apply.
+- **Wallet cap** (L8, partly): `/eco give` and `/eco set` refuse amounts over 10^15 instead of clamping; the
+  logged give records the amount actually credited.
+- **Config** (L9): a malformed `economy_ld.json` stops the server at startup with the file and error named;
+  `/eco reload` keeps the running config and shows the error.
+- **Mail queries** (L13): driven by the player's own rows (new index), not a walk over all unexpired mail.
+- **Single player** (L14): a relative `sqlite.file` is resolved against the world folder; dedicated servers are
+  unchanged.
+- **Client** (L15, L16): the auction and money bag screens close on the bound inventory key, not E; the purse
+  caches its text and resets on disconnect; client packet receivers moved under `client/`; unused
+  `CountdownCell` removed; the FTB Quests integration is guarded against a missing or incompatible FTB Quests.
+
 ## 1.0.11 — audit Medium fixes
 
 - **Expired mail pays its unclaimed coins to the wallet** (audit M1). Mail to named players that expires with

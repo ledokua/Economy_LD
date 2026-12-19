@@ -27,6 +27,9 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 
 **Totals:** Critical 1, High 1, Medium 6, Low 16.
 
+**Status:** C1 and H1 fixed in 1.0.10, M1–M6 in 1.0.11, the Lows in 1.0.12. Still open: the M1 items, the M2 WAL
+choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player credits (not worth it).
+
 ---
 
 ## Critical
@@ -161,21 +164,21 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 
 ## Low
 
-### L1. Admin-shop management rights are fixed when the menu opens
+### L1. Admin-shop management rights are fixed when the menu opens — FIXED in 1.0.12
 - **Where:** `block/AdminShopBlock.java:48-49` and `network/ShopNetworking.java:509-519`.
 - **Problem:** `canManage` trusts `menu.isOwnerOrOperator()`.
 - **Impact:** Staff keep manage rights after turning admin mode off or losing the node, until they close the
   screen.
 - **Fix:** Re-check the admin mode and the permission in `canManage`.
 
-### L2. RESTOCK is accepted on admin shops, and those items are lost
+### L2. RESTOCK is accepted on admin shops, and those items are lost — FIXED in 1.0.12
 - **Where:** `network/ShopNetworking.java:317-320`; `db/AbstractJdbcEconomyDatabase.java:754`
   (`COALESCE(stock, 0)`).
 - **Problem:** The UI hides RESTOCK on admin shops, but the server doesn't refuse it. The items are taken, the stock
   becomes finite, and `returnStockToOwner` returns nothing (the owner is null).
 - **Fix:** Refuse restock when `menu.isAdminShop()`, as TAKE already does.
 
-### L3. Follow-up work queued during shutdown never runs
+### L3. Follow-up work queued during shutdown never runs — FIXED in 1.0.12 (not yet tried on a real shutdown)
 - **Where:** `manager/EconomyManager.java:455` (`shutdown` drains the executor in SERVER_STOPPED),
   `EconomyLdMod.java:95-110`, `item/Coins.java:152-164, 240-259`, `mail/EconomyMail.java:294-322`.
 - **Problem:** Futures that finish while the executor drains post their second half with `server.execute`, and
@@ -185,14 +188,14 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 - **Fix:** Refuse new economy actions from SERVER_STOPPING on, and run the remaining follow-ups after the drain, or
   mail their results inside the transaction.
 
-### L4. Mail delivery failures are silent
+### L4. Mail delivery failures are silent — FIXED in 1.0.12 (no retry queue)
 - **Where:** `manager/EconomyManager.java:414-423` (`deliverCurrency` / `deliverItem` always return a completed
   future), `mail/MailBatcher.java:87-93`, `item/Coins.java:171-175`.
 - **Problem:** The `.exceptionally` handlers in `Coins.returnCoins` and the FTB Quests fallback are dead code. A
   failed insert is logged as "Lost a mail" and nothing is retried.
 - **Fix:** Return the real send future, or persist pending deliveries and retry.
 
-### L5. Unreadable items are dropped while the coins still move; one corrupt row blocks a whole queue
+### L5. Unreadable items are dropped while the coins still move; one corrupt row blocks a whole queue — FIXED in 1.0.12 (shop listings not covered)
 - **Where:** `db/MailSql.java:180-184` and `:430-433`; `db/AbstractJdbcEconomyDatabase.java:1381`
   (`processExpiredAuctions`).
 - **Problem:** `parseOptional` returns EMPTY for items from a removed mod. The attachment is skipped but the
@@ -203,7 +206,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   - Treat an EMPTY result as a claim or settlement blocker and log it.
   - Catch decode errors per row and quarantine that row.
 
-### L6. Name lookups can pick the wrong wallet
+### L6. Name lookups can pick the wrong wallet — FIXED in 1.0.12
 - **Where:** `db/AbstractJdbcEconomyDatabase.java:166, 184` (`LOWER(username) = LOWER(?)`, no `ORDER BY`, no
   unique constraint).
 - **Problem:** After a player renames and someone else takes the old name, two wallets share it.
@@ -212,28 +215,28 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 - **Fix:** In `upsertWallet`, clear the name from other rows; add a `COLLATE NOCASE` index; or resolve names
   through the server's profile cache first.
 
-### L7. LuckPerms permission checks ignore the player's contexts
+### L7. LuckPerms permission checks ignore the player's contexts — FIXED in 1.0.12
 - **Where:** `util/PermissionHelper.java:393-394` (`getPermissionData(QueryOptions.defaultContextualOptions())`).
 - **Problem:** The query uses an empty context set, so nodes scoped by `server=`, `world=` and so on never match:
   scoped grants are ignored, and scoped denials fall back to the operator level.
 - **Note:** `metaInt` (`:404`) does use the player's contexts.
 - **Fix:** Use `getPermissionData()` with no arguments, or `contextManager.getQueryOptions(user)`.
 
-### L8. The wallet cap destroys money silently
+### L8. The wallet cap destroys money silently — PARTLY FIXED in 1.0.12 (admin give/set and the give log; player credits still clamp — not worth it)
 - **Where:** every credit uses `MIN(balance + ?, 1e15)`, e.g. `db/AbstractJdbcEconomyDatabase.java:468, 838, 950,
   1144, 1255, 1266, 1517`.
 - **Problem:** The matching debit or claim takes the full amount, so anything above the cap disappears.
 - **Also:** The 1.0.9 logged give writes the requested amount, not the amount actually credited (`:291`).
 - **Fix:** Roll back when `balance + amount > MAX_BALANCE` instead of clamping.
 
-### L9. A broken config silently falls back to defaults, including the database file
+### L9. A broken config silently falls back to defaults, including the database file — FIXED in 1.0.12
 - **Where:** `config/ConfigLoader.java:151-156`.
 - **Problem:** A JSON error logs one line and uses defaults. That resets fees, taxes and `adminSellDailyCoins`
   (which turns the anti-farm cap off), and at startup a custom `sqlite.file` silently becomes `economy_ld.db`.
 - **Fix:** On a parse failure at startup, refuse to open the database; on reload, keep the current config and
   report the error.
 
-### L10. `/ah cancel <prefix>` acts on the first matching auction
+### L10. `/ah cancel <prefix>` acts on the first matching auction — FIXED in 1.0.12
 - **Where:** `command/AuctionCommand.java:188-201`.
 - **Problem:**
   - It takes the first `startsWith` match among all auctions, even for a one-character prefix.
@@ -243,7 +246,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 - **Fix:** Match only the caller's own auctions (unless admin), refuse ambiguous prefixes, and check the permission
   before going async.
 
-### L11. Auction economy and notification gaps
+### L11. Auction economy and notification gaps — FIXED in 1.0.12 except the fee base (needs LeDok)
 - **Fee on start price only:** the listing fee ignores the buyout price (`network/AuctionNetworking.java:153`), so
   start 1 plus a market-value buyout costs no fee.
 - **Bids above the buyout:** they are accepted (`:211`), which disables BUY NOW and still waits for the timer.
@@ -257,25 +260,25 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   - Return the actual refunded bidder from the database.
   - Sync the affected players on expiry.
 
-### L12. Bulk shop buys spill on the ground
+### L12. Bulk shop buys spill on the ground — FIXED in 1.0.12 (overflow is mailed)
 - **Where:** `network/ShopNetworking.java:90` via `InventoryOps.giveOrDrop`.
 - **Problem:** There is no free-space check. Up to 64 operations × per-op 3456 can drop hundreds of stacks, causing
   lag and items that despawn or get taken.
 - **Fix:** Mail the overflow, or limit the number of operations to the free space.
 
-### L13. Mail queries scan every player's unexpired mail
+### L13. Mail queries scan every player's unexpired mail — FIXED in 1.0.12
 - **Where:** `db/MailSql.java:53-59` (`VISIBLE`); EXPLAIN shows it driven by the `mail_expires` index.
 - **Problem:** The per-player filter is in the LEFT JOIN, so every list, claim or count walks all unexpired mail on
   the server.
 - **Fix:** A UNION of the player's `mail_status` rows plus `audience = 'all'` mail, indexed.
 
-### L14. All single-player worlds share one database
+### L14. All single-player worlds share one database — FIXED in 1.0.12 (dedicated servers unchanged)
 - **Where:** `db/DatabaseFactory.java:13` (resolves against the game directory, not the world).
 - **Problem:** Balances, shops and mail carry across worlds. Items serialized under one world's datapacks can decode
   as EMPTY in another (L5).
 - **Fix:** On an integrated server, resolve the path against the world folder.
 
-### L15. Shop and purse UX issues
+### L15. Shop and purse UX issues — FIXED in 1.0.12
 - **Previous shop shows first:** the client menu always has shop ID 0 (`screen/ModMenus.java:20`), so a new shop
   screen first shows the last shop's listings until its own sync arrives. A late sync can overwrite it
   (`client/screen/ShopScreen.java:123-126`). It is display only; the server checks the real shop.
@@ -292,7 +295,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   - Use `options.keyInventory.matches(...)`.
   - Cache the purse values until they change.
 
-### L16. Maintainability
+### L16. Maintainability — FIXED in 1.0.12
 - **Client classes in common code:** `network/ShopNetworking.java:3, 7, 365-369` and
   `network/AuctionNetworking.java:3, 8, 70-78` import client-only classes (`ClientPlayNetworking`, the client
   state). It is safe today only because those lambdas are never linked on a dedicated server.

@@ -39,7 +39,6 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.ItemStack;
 import org.jetbrains.annotations.Nullable;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -417,7 +416,9 @@ public class AuctionScreen extends CanvasScreen {
         if (sel != null && !sel.id().equals(lastBidSeededFor)) {
             lastBidSeededFor = sel.id();
             long minBid = sel.currentBid() + 1;
-            bidField.range(minBid, Long.MAX_VALUE).value(minBid);
+            // A bid can't go past the buy-now price: reaching it buys the auction at that price (audit L11).
+            long maxBid = sel.buyoutAvailable() ? Math.max(minBid, sel.buyoutPrice()) : Long.MAX_VALUE;
+            bidField.range(minBid, maxBid).value(minBid);
         }
         if (sel == null) lastBidSeededFor = null;
     }
@@ -431,6 +432,11 @@ public class AuctionScreen extends CanvasScreen {
                     Component.translatable("economy_ld.screen.auction.toast.bid_too_low.title"),
                     Component.translatable("economy_ld.screen.auction.dialog.bid.error_greater",
                             CoinText.amount(sel.currentBid())));
+            return;
+        }
+        // At the buy-now price it is a buyout: confirm it like BUY NOW. The server settles such a bid the same way.
+        if (sel.buyoutAvailable() && bid >= sel.buyoutPrice()) {
+            openBuyoutConfirm(sel);
             return;
         }
         ClientPlayNetworking.send(new PlaceBidC2SPacket(sel.id(), bid));
@@ -898,10 +904,18 @@ public class AuctionScreen extends CanvasScreen {
         if (ended != actionBarEnded) updateActionBar();
     }
 
+    /**
+     * The inventory key closes the screen, whatever it is bound to (audit L15). Letter keys reach here even while
+     * typing (TextField takes characters via charTyped), so it is skipped then.
+     */
     @Override
-    protected boolean onCanvasKeyPressed(int key, int modifiers) {
-        // Letter keys reach here even while typing (TextField takes characters via charTyped), so skip E then.
-        if (key == GLFW.GLFW_KEY_E && !(input.focusedNode() instanceof TextField)) { onClose(); return true; }
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (super.keyPressed(keyCode, scanCode, modifiers)) return true;
+        if (minecraft != null && minecraft.options.keyInventory.matches(keyCode, scanCode)
+                && !(input.focusedNode() instanceof TextField)) {
+            onClose();
+            return true;
+        }
         return false;
     }
 }

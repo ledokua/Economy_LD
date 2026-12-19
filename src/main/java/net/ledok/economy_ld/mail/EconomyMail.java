@@ -48,7 +48,7 @@ public final class EconomyMail {
         NOTHING,
         /**
          * An extra can't be claimed now (no handler for its type, or its handler refused): nothing changed;
-         * {@code message} says why (1.0.8).
+         * {@code message} says why (1.0.8). Also when the server is stopping and takes no new claims (1.0.12).
          */
         BLOCKED
     }
@@ -221,8 +221,11 @@ public final class EconomyMail {
      * thread.
      */
     public static CompletableFuture<ClaimResult> claim(ServerPlayer player, long mailId) {
+        if (!EconomyManager.getInstance().isAcceptingActions()) {
+            return CompletableFuture.completedFuture(stopping());
+        }
         CompletableFuture<ClaimResult> result = new CompletableFuture<>();
-        list(player.getUUID()).whenComplete((mails, error) -> player.server.execute(() -> {
+        list(player.getUUID()).whenComplete((mails, error) -> EconomyManager.onServer(player.server, () -> {
             if (error != null) {
                 result.completeExceptionally(error);
                 return;
@@ -256,8 +259,11 @@ public final class EconomyMail {
      * reason in {@code message}). Completes on the server thread.
      */
     public static CompletableFuture<ClaimResult> claimAll(ServerPlayer player) {
+        if (!EconomyManager.getInstance().isAcceptingActions()) {
+            return CompletableFuture.completedFuture(stopping());
+        }
         CompletableFuture<ClaimResult> result = new CompletableFuture<>();
-        list(player.getUUID()).whenComplete((mails, error) -> player.server.execute(() -> {
+        list(player.getUUID()).whenComplete((mails, error) -> EconomyManager.onServer(player.server, () -> {
             if (error != null) {
                 result.completeExceptionally(error);
                 return;
@@ -284,6 +290,12 @@ public final class EconomyMail {
         return result;
     }
 
+    /** The server is stopping: nothing is claimed, and the message says why (the mail stays). */
+    private static ClaimResult stopping() {
+        return new ClaimResult(ClaimStatus.BLOCKED, 0, 0, 0, 0, 0, 0, 0,
+                Component.translatable("economy_ld.toast.stopping.body"));
+    }
+
     /** Claims the mails in the database, then gives what each claim returned on the server thread. */
     private static void claimChecked(ServerPlayer player, List<Mail> mails, int leftOver, int blocked,
                                      @Nullable Component blockedReason, CompletableFuture<ClaimResult> result) {
@@ -292,7 +304,7 @@ public final class EconomyMail {
             claims.add(EconomyManager.getInstance().mailDatabase().claimMail(player.getUUID(), mail.id()));
         }
         CompletableFuture.allOf(claims.toArray(CompletableFuture[]::new)).whenComplete((ignored, error) ->
-                player.server.execute(() -> {
+                EconomyManager.onServer(player.server, () -> {
                     int claimed = 0;
                     long items = 0;
                     long coins = 0;

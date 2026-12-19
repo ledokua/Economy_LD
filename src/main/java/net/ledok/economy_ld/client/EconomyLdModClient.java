@@ -12,8 +12,6 @@ import net.ledok.economy_ld.client.screen.EcoToasts;
 import net.ledok.economy_ld.client.screen.MoneyBagScreen;
 import net.ledok.economy_ld.client.screen.ShopClientState;
 import net.ledok.economy_ld.client.screen.ShopScreen;
-import net.ledok.economy_ld.network.AuctionNetworking;
-import net.ledok.economy_ld.network.ShopNetworking;
 import net.ledok.economy_ld.screen.ModMenus;
 import net.ledok.economy_ld.item.CoinItem;
 import net.ledok.economy_ld.item.ModItems;
@@ -30,8 +28,8 @@ public class EconomyLdModClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
         MenuScreens.register(ModMenus.SHOP_BROWSE, ShopScreen::new); // VectorLib port (owo original: ShopBrowseScreen)
-        ShopNetworking.registerClientReceivers();
-        AuctionNetworking.registerClientReceivers();
+        ShopClientNetworking.register();
+        AuctionClientNetworking.register();
         EcoToasts.register(); // notice receiver + the HUD toast overlay shared by every screen
         InventoryPurse.register(); // the money bag button + withdraw panel in the survival inventory
         // Toast close buttons: overlays take no input, so clicks are checked before any screen handles them.
