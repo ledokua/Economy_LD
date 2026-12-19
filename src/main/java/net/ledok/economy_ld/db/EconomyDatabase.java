@@ -43,6 +43,15 @@ public interface EconomyDatabase {
     /** Atomically takes {@code amount} if the balance covers it; returns false otherwise. */
     CompletableFuture<Boolean> takeBalance(UUID uuid, String username, long amount);
 
+    /** {@link #addBalance} plus its {@code transactions} row (from: none, to: the player), in one transaction. */
+    CompletableFuture<Void> addBalanceLogged(UUID uuid, String username, long delta, String type, String note);
+
+    /**
+     * {@link #takeBalance} plus its {@code transactions} row (from: the player, to: none), in one transaction;
+     * nothing is written when the funds are short (false).
+     */
+    CompletableFuture<Boolean> takeBalanceLogged(UUID uuid, String username, long amount, String type, String note);
+
     CompletableFuture<List<TopBalance>> getTopBalances(int limit);
 
     CompletableFuture<List<TransactionEntry>> getTransactionHistory(UUID uuid, int limit);

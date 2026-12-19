@@ -1,5 +1,6 @@
 package net.ledok.economy_ld.screen;
 
+import net.ledok.economy_ld.block.ShopBlockEntity;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.player.Inventory;
@@ -44,11 +45,19 @@ public class ShopBrowseScreenHandler extends AbstractContainerMenu {
 
     @Override
     public boolean stillValid(Player player) {
-        return player.distanceToSqr(
+        if (player.distanceToSqr(
                 this.blockPos.getX() + 0.5,
                 this.blockPos.getY() + 0.5,
                 this.blockPos.getZ() + 0.5
-        ) < 64.0;
+        ) >= 64.0) {
+            return false;
+        }
+        // On the server the menu also closes once its shop block is gone or holds another shop, so a menu can't
+        // keep managing or selling into a shop that was removed. (The client's menu has no shop id; it only measures.)
+        if (player.level().isClientSide() || shopId.equals(new UUID(0L, 0L))) {
+            return true;
+        }
+        return player.level().getBlockEntity(blockPos) instanceof ShopBlockEntity shop && shopId.equals(shop.getShopId());
     }
 
     public UUID getShopId() {

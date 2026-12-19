@@ -288,6 +288,66 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
+    public CompletableFuture<Void> addBalanceLogged(UUID uuid, String username, long delta, String type, String note) {
+        return CompletableFuture.runAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    upsertWallet(conn, uuid, username);
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE wallets SET username = ?, balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
+                        ps.setString(1, username);
+                        ps.setLong(2, delta);
+                        ps.setString(3, uuid.toString());
+                        ps.executeUpdate();
+                    }
+                    insertTransaction(conn, type, null, uuid, delta, note);
+                    conn.commit();
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to add balance for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> takeBalanceLogged(UUID uuid, String username, long amount, String type, String note) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    upsertWallet(conn, uuid, username);
+                    boolean taken;
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE wallets SET balance = balance - ? WHERE uuid = ? AND balance >= ?")) {
+                        ps.setLong(1, amount);
+                        ps.setString(2, uuid.toString());
+                        ps.setLong(3, amount);
+                        taken = ps.executeUpdate() > 0;
+                    }
+                    if (taken) {
+                        insertTransaction(conn, type, uuid, null, amount, note);
+                    }
+                    conn.commit();
+                    return taken;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to take balance for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    @Override
     public CompletableFuture<List<TopBalance>> getTopBalances(int limit) {
         return CompletableFuture.supplyAsync(() -> {
             int normalizedLimit = Math.max(1, Math.min(100, limit));
@@ -516,6 +576,10 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                          INSERT INTO shop_listings (id, shop_id, item_nbt, price_buy, price_sell, per_op, buy_cap, stock, daily_limit)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                          """)) {
+                // A listing must belong to a shop row: an orphan listing has no owner to pay its sales.
+                if (!shopExists(conn, shopId)) {
+                    throw new IllegalStateException("Shop " + shopId + " does not exist");
+                }
                 boolean adminShop = isAdminShop(conn, shopId);
                 ps.setString(1, UUID.randomUUID().toString());
                 ps.setString(2, shopId.toString());
@@ -697,7 +761,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                  PreparedStatement ps = conn.prepareStatement("""
                          UPDATE shop_listings
                          SET stock = COALESCE(stock, 0) + ?
-                         WHERE id = ?
+                         WHERE id = ? AND shop_id IN (SELECT id FROM shops)
                          """)) {
                 ps.setInt(1, Math.max(1, quantity));
                 ps.setString(2, listingId.toString());
@@ -867,8 +931,18 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         return false;
                     }
 
+                    // A listing whose shop row is gone, or a player shop without an owner, has nobody to pay
+                    // the seller: refuse rather than credit money that is debited from no one.
+                    if (!shopExistsForListing(conn, listingId)) {
+                        conn.rollback();
+                        return false;
+                    }
                     UUID ownerUuid = findShopOwnerUuidForListing(conn, listingId);
-                    if (!adminShop && ownerUuid != null) {
+                    if (!adminShop && ownerUuid == null) {
+                        conn.rollback();
+                        return false;
+                    }
+                    if (!adminShop) {
                         ensureWalletExists(conn, ownerUuid);
                         long ownerBalance;
                         try (PreparedStatement q = conn.prepareStatement("SELECT balance FROM wallets WHERE uuid = ?")) {
@@ -1763,6 +1837,26 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
             q.setString(1, listingId.toString());
             try (ResultSet rs = q.executeQuery()) {
                 return rs.next() && rs.getBoolean("is_admin");
+            }
+        }
+    }
+
+    private static boolean shopExists(Connection conn, UUID shopId) throws SQLException {
+        try (PreparedStatement q = conn.prepareStatement("SELECT 1 FROM shops WHERE id = ?")) {
+            q.setString(1, shopId.toString());
+            try (ResultSet rs = q.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private static boolean shopExistsForListing(Connection conn, UUID listingId) throws SQLException {
+        try (PreparedStatement q = conn.prepareStatement("""
+                SELECT 1 FROM shop_listings sl JOIN shops s ON sl.shop_id = s.id WHERE sl.id = ?
+                """)) {
+            q.setString(1, listingId.toString());
+            try (ResultSet rs = q.executeQuery()) {
+                return rs.next();
             }
         }
     }

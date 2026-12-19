@@ -134,6 +134,9 @@ public final class ShopNetworking {
                             // synchronously on the main thread, so a second sell packet
                             // for the same items finds an empty inventory instead of
                             // getting paid twice.
+                            if (!stillTrading(context.player(), menu)) {
+                                return;
+                            }
                             int removed = InventoryOps.removeMatchingItems(context.player(), listing.itemStack(), items);
                             if (removed < items) {
                                 long dropped = removed > 0
@@ -329,6 +332,9 @@ public final class ShopNetworking {
                         listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
                             Component item = EcoNotices.item(listing.itemStack());
                             int quantity = Math.max(1, payload.quantity());
+                            if (!stillTrading(context.player(), menu)) {
+                                return;
+                            }
                             int removed = InventoryOps.removeMatchingItems(context.player(), listing.itemStack(), quantity);
                             if (removed < quantity) {
                                 long dropped = removed > 0
@@ -503,6 +509,19 @@ public final class ShopNetworking {
             EcoNotices.droppedItems(player, dropped);
             syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
         }));
+    }
+
+    /**
+     * Whether items may still be taken from this player after an async step: the packet's player must still be the
+     * live, online and alive one, with this shop menu open. Otherwise they logged out (their inventory is already
+     * saved), respawned (a new player object), or closed the shop, and taking items from the captured object would
+     * keep them in the saved inventory while the sale is paid or the stock added.
+     */
+    private static boolean stillTrading(ServerPlayer player, ShopBrowseScreenHandler menu) {
+        return player.server.getPlayerList().getPlayer(player.getUUID()) == player
+                && !player.hasDisconnected()
+                && player.isAlive()
+                && player.containerMenu == menu;
     }
 
     /** Owner-only actions: a closed menu and a non-owner get different explanations. */

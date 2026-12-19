@@ -14,6 +14,7 @@ import net.minecraft.world.item.ItemStack;
 import org.slf4j.Logger;
 
 import java.util.UUID;
+import org.jetbrains.annotations.Nullable;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.List;
@@ -176,6 +177,51 @@ public final class EconomyManager {
             return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be at most " + EconomyDatabase.MAX_BALANCE));
         }
         return requireDatabase().addBalance(uuid, username, amount);
+    }
+
+    /**
+     * Credits a wallet and logs it in {@code transactions}, in one database transaction — for payments from other mods
+     * (dungeon and raid rewards, dailies, refunds), so they show up in {@code /eco history}. {@code type} is a short code
+     * such as {@code RAID_REWARD} (upper-cased, at most 16 characters); {@code note} says what paid (at most 255
+     * characters, may be null). The row has no sender ({@code from_uuid} null: the server). Same limits as
+     * {@link #give(UUID, String, long)}.
+     */
+    public CompletableFuture<Void> give(UUID uuid, String username, long amount, String type, @Nullable String note) {
+        if (amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        if (amount > EconomyDatabase.MAX_BALANCE) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be at most " + EconomyDatabase.MAX_BALANCE));
+        }
+        return requireDatabase().addBalanceLogged(uuid, username, amount, logType(type), logNote(note));
+    }
+
+    /**
+     * Debits a wallet and logs it ({@code from_uuid} the player, no receiver), in one database transaction; false
+     * (and no row) when the funds are short. {@code type} and {@code note} as in {@link #give(UUID, String, long, String, String)}.
+     */
+    public CompletableFuture<Boolean> take(UUID uuid, String username, long amount, String type, @Nullable String note) {
+        if (amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        return requireDatabase().takeBalanceLogged(uuid, username, amount, logType(type), logNote(note));
+    }
+
+    /** A transaction type as stored: trimmed, upper case, at most 16 characters; "EXTERNAL" when blank. */
+    static String logType(@Nullable String type) {
+        String t = type == null ? "" : type.trim().toUpperCase(java.util.Locale.ROOT);
+        if (t.isEmpty()) {
+            return "EXTERNAL";
+        }
+        return t.length() > 16 ? t.substring(0, 16) : t;
+    }
+
+    /** A transaction note as stored: at most 255 characters; null stays null. */
+    static String logNote(@Nullable String note) {
+        if (note == null) {
+            return null;
+        }
+        return note.length() > 255 ? note.substring(0, 255) : note;
     }
 
     public CompletableFuture<Boolean> take(UUID uuid, String username, long amount) {

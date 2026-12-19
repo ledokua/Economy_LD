@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.10 — audit fixes C1 and H1 (shops)
+
+- **A sale into a listing with no shop behind it is refused** (audit C1). Before, a listing whose shop row was gone
+  — an open menu outliving its broken shop, or a shop block restored by a copy tool — paid the seller with money
+  debited from no one. Now:
+  - `sellItem` refuses when the listing's shop row is missing, and when a player shop has no owner;
+  - `addListing` and `restockListing` refuse a shop that doesn't exist;
+  - every database connection turns SQLite's foreign keys on, so no new orphan listing can be written (rows already
+    orphaned are left alone and can still be updated or deleted);
+  - a shop menu closes on the server once its block is gone or holds another shop;
+  - opening or placing a shop block re-creates its row if it went missing.
+- **Shop sell and restock only take items from the player who is still there** (audit H1). After the asynchronous
+  listing lookup, the items were taken from the player object captured when the packet arrived. If the player had
+  logged out (inventory already saved) or respawned in that moment, they kept the items and were still paid, or the
+  stock was still added. Both now check that it is the same live, online player with this shop's menu open, and do
+  nothing otherwise.
+
+## 1.0.9 — logged give and take for other mods
+
+- **`EconomyManager.give(UUID, String, long, String type, String note)`** and
+  **`take(UUID, String, long, String type, String note)`**: the balance change and its `transactions` row in one
+  database transaction, so payments from other mods (dungeon and raid rewards, dailies, refunds, wagers) show up in
+  `/eco history`. A give's row has no sender (the server), a take's no receiver. `type` is upper-cased and cut to
+  16 characters (blank: `EXTERNAL`), `note` to 255. Works for offline players too (it credits the wallet directly).
+- The old `give(UUID, String, long)` and `take(UUID, String, long)` are unchanged, still without a row, so existing
+  callers keep working.
+
 ## 1.0.8 — mail extras: other mods' attachments
 
 - **Mail can carry more than items and coins.** Another mod attaches a `MailExtra(type, data)`

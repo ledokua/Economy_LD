@@ -7,11 +7,11 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.7. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.10. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default), unclaimed items and coins included; see [Mail](#mail).
 
-Version 1.0.7 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
+Version 1.0.10 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
 
 ## Contents
@@ -568,8 +568,8 @@ An honest list of the sharp edges in this version:
 
 - **Expired mail is deleted** with its items and coins, on real-world time, so server downtime counts
   against it. Players need Eden_LD to read and claim mail.
-- **Coin payouts credited straight to a wallet through the API are not logged** — quest, duel and dungeon
-  rewards that skip mail leave no trace in `/eco history`.
+- **Coin payouts through the old `give` / `take` (without a type) are not logged.** Mods that switch to the
+  logged overloads (1.0.9) show up in `/eco history`; until each one does, its payouts leave no trace there.
 - **An auction with a bid can never be canceled**, by anyone, including operators.
 - **Admin shops have no budget or tax.** Money paid to one is destroyed and money paid out is created.
 - **Timed-out auction payouts are mailed to the seller**, where they can expire; buyouts pay the wallet.
@@ -629,8 +629,12 @@ EconomyManager eco = EconomyManager.getInstance();   // throws until Economy_LD 
 
 eco.getBalance(uuid, username)                       // CompletableFuture<Long> — creates the wallet at 0
 eco.getBalanceByUsername(name)                       // CompletableFuture<OptionalLong> — no wallet, no row created
-eco.give(uuid, username, amount)                     // credit a wallet, online or not
-eco.take(uuid, username, amount)                     // CompletableFuture<Boolean> — false if funds are short
+eco.give(uuid, username, amount)                     // credit a wallet, online or not (not logged)
+eco.take(uuid, username, amount)                     // CompletableFuture<Boolean> — false if funds are short (not logged)
+eco.give(uuid, username, amount, "RAID_REWARD", "arenas_ld:void_blossom · nightmare · Lv 40")
+                                                     // 1.0.9: credit + transactions row in one DB transaction
+eco.take(uuid, username, amount, "WAGER", "duel stake") // 1.0.9: debit + row; false (no row) if funds are short
+eco.logTransaction(type, fromUuid, toUuid, amount, note) // a row on its own (no balance change)
 eco.set(uuid, username, balance)
 eco.transfer(fromUuid, fromName, toUuid, toName, amount)
 eco.deliverCurrency(uuid, amount, "MY_MOD_REWARD")   // mail coins (one tick's deliveries share a mail)

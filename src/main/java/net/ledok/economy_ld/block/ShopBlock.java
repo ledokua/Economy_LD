@@ -221,35 +221,27 @@ public class ShopBlock extends BaseEntityBlock {
             boolean admin,
             boolean allowOwnerUpdate
     ) {
-        boolean changed = false;
         if (shopBe.getShopId() == null) {
             shopBe.setShopId(UUID.randomUUID());
-            changed = true;
         }
         if (admin) {
             if (shopBe.getOwnerUuid() != null) {
                 shopBe.setOwnerUuid(null);
-                changed = true;
             }
             if (!shopBe.isAdminShop()) {
                 shopBe.setAdminShop(true);
-                changed = true;
             }
         } else {
             if (shopBe.isAdminShop()) {
                 shopBe.setAdminShop(false);
-                changed = true;
             }
             if ((shopBe.getOwnerUuid() == null || allowOwnerUpdate) && !player.getUUID().equals(shopBe.getOwnerUuid())) {
                 shopBe.setOwnerUuid(player.getUUID());
-                changed = true;
             }
         }
 
-        if (!changed) {
-            return;
-        }
-
+        // Upserted on every placement and open, not only on change: a shop block whose row went missing (a failed
+        // write, a block restored by a copy tool) gets it back, instead of holding listings that belong to no shop.
         EconomyManager.getInstance().upsertShop(
                 shopBe.getShopId(),
                 shopBe.getOwnerUuid(),

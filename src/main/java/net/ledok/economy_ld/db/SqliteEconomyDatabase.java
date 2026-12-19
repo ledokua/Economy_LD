@@ -17,7 +17,16 @@ public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
 
     @Override
     protected Connection connection() throws SQLException {
-        return DriverManager.getConnection(jdbcUrl);
+        Connection conn = DriverManager.getConnection(jdbcUrl);
+        // SQLite ignores FOREIGN KEY clauses unless each connection turns them on: without this, a listing could
+        // be added to (or outlive) a shop that no longer exists. Rows that are already orphaned are left as they are.
+        try (java.sql.Statement statement = conn.createStatement()) {
+            statement.execute("PRAGMA foreign_keys = ON");
+        } catch (SQLException e) {
+            conn.close();
+            throw e;
+        }
+        return conn;
     }
 
     @Override
