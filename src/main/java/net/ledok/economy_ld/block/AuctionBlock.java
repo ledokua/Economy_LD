@@ -77,6 +77,7 @@ public class AuctionBlock extends HorizontalDirectionalBlock {
             return InteractionResult.CONSUME;
         }
 
+        net.ledok.economy_ld.auction.AuctionViewers.opened(serverPlayer, pos);
         ServerPlayNetworking.send(serverPlayer, new OpenAuctionScreenS2CPacket());
         AuctionNetworking.syncAuctionsToPlayer(serverPlayer);
         return InteractionResult.CONSUME;

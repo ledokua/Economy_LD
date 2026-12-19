@@ -100,6 +100,7 @@ public final class AuctionCommand {
             return 0;
         }
 
+        net.ledok.economy_ld.auction.AuctionViewers.opened(player, null);
         ServerPlayNetworking.send(player, new OpenAuctionScreenS2CPacket());
         AuctionNetworking.syncAuctionsToPlayer(player);
         return 1;

@@ -7,7 +7,10 @@ import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.auction.AuctionRecord;
 import net.ledok.economy_ld.client.screen.AuctionClientState;
 import net.ledok.economy_ld.manager.EconomyManager;
+import net.ledok.economy_ld.auction.AuctionViewers;
+import net.ledok.economy_ld.network.packet.c2s.AuctionClosedC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.BuyoutAuctionC2SPacket;
+import net.ledok.economy_ld.util.ActionLimiter;
 import net.ledok.economy_ld.network.packet.c2s.CancelAuctionC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.PlaceAuctionC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.PlaceBidC2SPacket;
@@ -49,22 +52,40 @@ public final class AuctionNetworking {
         PayloadTypeRegistry.playC2S().register(CancelAuctionC2SPacket.TYPE, CancelAuctionC2SPacket.CODEC);
         PayloadTypeRegistry.playS2C().register(AuctionListSyncS2CPacket.TYPE, AuctionListSyncS2CPacket.CODEC);
         PayloadTypeRegistry.playS2C().register(OpenAuctionScreenS2CPacket.TYPE, OpenAuctionScreenS2CPacket.CODEC);
+        PayloadTypeRegistry.playC2S().register(AuctionClosedC2SPacket.TYPE, AuctionClosedC2SPacket.CODEC);
+    }
+
+    /**
+     * Whether this auction action may run: the player has the auction house open where {@code accessMode} allows it
+     * (audit M4), and isn't sending actions faster than {@link ActionLimiter} allows (audit M2).
+     */
+    private static boolean mayAct(ServerPlayer player) {
+        return AuctionViewers.canAct(player) && ActionLimiter.allow(player, ActionLimiter.Kind.AUCTION);
     }
 
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(PlaceAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handlePlaceAuction(payload, context.player())));
+                context.server().execute(() -> {
+                    if (mayAct(context.player())) handlePlaceAuction(payload, context.player());
+                }));
 
         ServerPlayNetworking.registerGlobalReceiver(PlaceBidC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handlePlaceBid(payload, context.player())));
+                context.server().execute(() -> {
+                    if (mayAct(context.player())) handlePlaceBid(payload, context.player());
+                }));
 
         ServerPlayNetworking.registerGlobalReceiver(BuyoutAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handleBuyout(payload, context.player())));
+                context.server().execute(() -> {
+                    if (mayAct(context.player())) handleBuyout(payload, context.player());
+                }));
 
         ServerPlayNetworking.registerGlobalReceiver(CancelAuctionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handleCancel(payload, context.player())));
+                context.server().execute(() -> {
+                    if (mayAct(context.player())) handleCancel(payload, context.player());
+                }));
 
-
+        ServerPlayNetworking.registerGlobalReceiver(AuctionClosedC2SPacket.TYPE, (payload, context) ->
+                AuctionViewers.closed(context.player().getUUID()));
     }
 
     public static void registerClientReceivers() {
@@ -89,21 +110,30 @@ public final class AuctionNetworking {
                                 )))));
     }
 
+    /**
+     * Sends the market to the players who have the auction house open ({@link AuctionViewers}), not to everyone
+     * online (audit M3). The viewer list is read on the server thread, and each balance with a read-only query.
+     */
     public static void syncAuctionsToAll(MinecraftServer server) {
         EconomyManager manager = EconomyManager.getInstance();
-        manager.getActiveAuctions(server.registryAccess()).thenAccept(auctions -> {
-            List<ServerPlayer> players = new ArrayList<>(server.getPlayerList().getPlayers());
-            List<CompletableFuture<Void>> futures = players.stream().map(player ->
-                    manager.getBalance(player.getUUID(), player.getName().getString())
-                            .thenAccept(balance -> server.execute(() ->
-                                    ServerPlayNetworking.send(player, new AuctionListSyncS2CPacket(
-                                            auctions,
-                                            balance,
-                                            manager.getAuctionConfig_listingFeePercent()
-                                    ))))
-            ).collect(Collectors.toList());
-            // Fire all in parallel; explicit aggregation keeps futures strongly referenced
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new));
+        manager.getActiveAuctions(server.registryAccess()).thenAccept(auctions -> server.execute(() -> {
+            for (java.util.UUID viewer : List.copyOf(AuctionViewers.viewers())) {
+                ServerPlayer player = server.getPlayerList().getPlayer(viewer);
+                if (player == null) {
+                    AuctionViewers.closed(viewer);
+                    continue;
+                }
+                manager.peekBalance(viewer).thenAccept(balance -> server.execute(() -> {
+                    ServerPlayer live = server.getPlayerList().getPlayer(viewer);
+                    if (live != null) {
+                        ServerPlayNetworking.send(live, new AuctionListSyncS2CPacket(
+                                auctions, balance, manager.getAuctionConfig_listingFeePercent()));
+                    }
+                }));
+            }
+        })).exceptionally(e -> {
+            EconomyLdMod.LOGGER.warn("Auction market sync failed", e);
+            return null;
         });
     }
 

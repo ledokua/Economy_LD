@@ -17,6 +17,7 @@ import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity;
 import net.ledok.economy_ld.network.packet.s2c.ShopListingsSyncS2CPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
 import net.ledok.economy_ld.shop.ShopListing;
+import net.ledok.economy_ld.util.ActionLimiter;
 import net.ledok.economy_ld.util.InventoryOps;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -51,6 +52,9 @@ public final class ShopNetworking {
     // Receiver bodies already run on the server thread; only DB future callbacks hop back with execute().
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(BuyItemC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (menu == null) {
                 reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.shop_closed");
@@ -104,6 +108,9 @@ public final class ShopNetworking {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(SellItemC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (menu == null) {
                 reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.shop_closed");
@@ -173,6 +180,9 @@ public final class ShopNetworking {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(AddListingC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (!canManage(context.player(), menu)) {
                 return;
@@ -188,9 +198,26 @@ public final class ShopNetworking {
                 reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.no_price");
                 return;
             }
-            EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell, normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()),
-                    normalizeCap(payload.dailyLimit()))
+            // Bounds on what one shop sends its visitors in one packet (audit M5).
+            var shopConfig = EconomyManager.getInstance().getConfig().shop;
+            if (savedSize(item, context.player()) > shopConfig.maxListingItemBytes) {
+                reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.item_too_large", EcoNotices.item(item));
+                return;
+            }
+            EconomyManager.getInstance().getListings(menu.getShopId())
+                    .thenCompose(existing -> {
+                        if (existing.size() >= shopConfig.maxListingsPerShop) {
+                            return CompletableFuture.failedFuture(new TooManyListings(existing.size()));
+                        }
+                        return EconomyManager.getInstance().addListing(menu.getShopId(), item, buy, sell,
+                                normalizePerOp(payload.perOp()), normalizeCap(payload.buyCap()), normalizeCap(payload.dailyLimit()));
+                    })
                     .whenComplete((ignored, error) -> context.server().execute(() -> {
+                        if (error != null && unwrap(error) instanceof TooManyListings) {
+                            reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.too_many_listings",
+                                    EcoNotices.count(shopConfig.maxListingsPerShop));
+                            return;
+                        }
                         if (error != null) {
                             failed(context.player(), error, "Failed to add a listing to shop " + menu.getShopId());
                             return;
@@ -203,6 +230,9 @@ public final class ShopNetworking {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(UpdateListingC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (!canManage(context.player(), menu)) {
                 return;
@@ -237,6 +267,9 @@ public final class ShopNetworking {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(RemoveListingC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (!canManage(context.player(), menu)) {
                 return;
@@ -272,6 +305,9 @@ public final class ShopNetworking {
         // TAKE: the owner moves stock (often what the shop bought from players) back into their inventory, keeping the
         // listing, its prices and limits. Only what fits is taken; the stock moves first, in one statement.
         ServerPlayNetworking.registerGlobalReceiver(TakeStockC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (!canManage(context.player(), menu) || menu.isAdminShop()) {
                 return;
@@ -318,6 +354,9 @@ public final class ShopNetworking {
         });
 
         ServerPlayNetworking.registerGlobalReceiver(RestockListingC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)) {
+                return;
+            }
             ShopBrowseScreenHandler menu = activeMenu(context.player());
             if (!canManage(context.player(), menu)) {
                 return;
@@ -522,6 +561,31 @@ public final class ShopNetworking {
                 && !player.hasDisconnected()
                 && player.isAlive()
                 && player.containerMenu == menu;
+    }
+
+    /** A shop already holds {@code maxListingsPerShop} listings. */
+    private static final class TooManyListings extends RuntimeException {
+        TooManyListings(int count) {
+            super("Shop already has " + count + " listings", null, false, false);
+        }
+    }
+
+    private static Throwable unwrap(Throwable error) {
+        return error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error;
+    }
+
+    /** How many bytes an item's saved data takes (what a listing stores and sends to visitors). */
+    private static int savedSize(ItemStack item, ServerPlayer player) {
+        try {
+            if (!(item.copyWithCount(1).saveOptional(player.registryAccess()) instanceof net.minecraft.nbt.CompoundTag tag)) {
+                return 0;
+            }
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            net.minecraft.nbt.NbtIo.write(tag, new java.io.DataOutputStream(bytes));
+            return bytes.size();
+        } catch (java.io.IOException e) {
+            return Integer.MAX_VALUE;
+        }
     }
 
     /** Owner-only actions: a closed menu and a non-owner get different explanations. */

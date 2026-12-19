@@ -58,6 +58,14 @@ public final class EconomyConfig {
          * (0 = no cap). The LuckPerms meta {@code economy_ld.shop_daily_sell_coins} replaces it per group or player.
          */
         public long adminSellDailyCoins = 0;
+        /**
+         * Most listings one shop may hold (1–256). A shop's listings travel to its visitors in one packet, so this and
+         * {@link #maxListingItemBytes} keep that packet under the network limit (audit M5). Shops already above it
+         * keep their listings but can't add more.
+         */
+        public int maxListingsPerShop = 48;
+        /** Largest item a listing may hold, as its saved data in bytes (1024–32000): books and heavy lore are big. */
+        public int maxListingItemBytes = 16384;
 
         private void sanitize() {
             try {
@@ -71,6 +79,8 @@ public final class EconomyConfig {
                 dailyResetZone = "Europe/Kyiv";
             }
             adminSellDailyCoins = Math.max(0L, adminSellDailyCoins);
+            maxListingsPerShop = Math.max(1, Math.min(256, maxListingsPerShop));
+            maxListingItemBytes = Math.max(1024, Math.min(32000, maxListingItemBytes));
         }
     }
 

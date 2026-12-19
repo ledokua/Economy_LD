@@ -873,6 +873,17 @@ public class AuctionScreen extends CanvasScreen {
         LAYOUT.resize(canvas, shell);
     }
 
+    /** Tells the server the auction house is closed, so it stops sending market updates (audit M3). */
+    @Override
+    public void removed() {
+        super.removed();
+        if (net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.canSend(
+                net.ledok.economy_ld.network.packet.c2s.AuctionClosedC2SPacket.TYPE)) {
+            net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.send(
+                    net.ledok.economy_ld.network.packet.c2s.AuctionClosedC2SPacket.INSTANCE);
+        }
+    }
+
     @Override
     public void tick() {
         super.tick();

@@ -160,6 +160,21 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     }
 
     @Override
+    public CompletableFuture<Long> peekBalance(UUID uuid) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection();
+                 PreparedStatement ps = conn.prepareStatement("SELECT balance FROM wallets WHERE uuid = ?")) {
+                ps.setString(1, uuid.toString());
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getLong("balance") : 0L;
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to read balance for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    @Override
     public CompletableFuture<OptionalLong> getBalanceByUsername(String username) {
         return CompletableFuture.supplyAsync(() -> {
             try (Connection conn = connection();
@@ -1607,7 +1622,28 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     public CompletableFuture<Void> cleanExpiredMail() {
         return CompletableFuture.runAsync(() -> {
             try (Connection conn = connection()) {
-                MailSql.cleanExpired(conn);
+                conn.setAutoCommit(false);
+                try {
+                    // Unclaimed coins go to the recipients' wallets (logged) before their mail is deleted (audit M1).
+                    for (MailSql.ExpiredCoins expired : MailSql.unclaimedExpiredCoins(conn)) {
+                        UUID player = UUID.fromString(expired.playerUuid());
+                        ensureWalletExists(conn, player);
+                        try (PreparedStatement credit = conn.prepareStatement(
+                                "UPDATE wallets SET balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
+                            credit.setLong(1, expired.coins());
+                            credit.setString(2, player.toString());
+                            credit.executeUpdate();
+                        }
+                        insertTransaction(conn, "MAIL_EXPIRED", null, player, expired.coins(), "mail:" + expired.mailId());
+                    }
+                    MailSql.cleanExpired(conn);
+                    conn.commit();
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to clean expired mail", e);
             }
@@ -1795,9 +1831,12 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
             insert.setString(2, username);
             insert.executeUpdate();
         }
-        try (PreparedStatement updateName = conn.prepareStatement("UPDATE wallets SET username = ? WHERE uuid = ?")) {
+        // Only when the name changed: getBalance calls this on every read (audit M2).
+        try (PreparedStatement updateName = conn.prepareStatement(
+                "UPDATE wallets SET username = ? WHERE uuid = ? AND username <> ?")) {
             updateName.setString(1, username);
             updateName.setString(2, uuid.toString());
+            updateName.setString(3, username);
             updateName.executeUpdate();
         }
     }

@@ -98,6 +98,11 @@ public final class EconomyManager {
         return database;
     }
 
+    /** A balance read that writes nothing (0 for a player without a wallet), for frequent refreshes. */
+    public CompletableFuture<Long> peekBalance(UUID uuid) {
+        return requireDatabase().peekBalance(uuid);
+    }
+
     public CompletableFuture<Long> getBalance(UUID uuid, String username) {
         return requireDatabase().getBalance(uuid, username);
     }

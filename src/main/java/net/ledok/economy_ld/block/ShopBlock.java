@@ -148,6 +148,7 @@ public class ShopBlock extends BaseEntityBlock {
         }
 
         if (level.getBlockEntity(pos) instanceof ShopBlockEntity shopBe) {
+            forgetCarriedShop(shopBe);
             ensureShopRecord(level, pos, shopBe, serverPlayer, false, true);
         }
     }
@@ -211,6 +212,17 @@ public class ShopBlock extends BaseEntityBlock {
                 remaining -= count;
             }
         }
+    }
+
+    /**
+     * A placed shop block always starts as a new shop. An item carrying block-entity data (creative pick-block with
+     * data, a mod that keeps it) would otherwise bring an existing shop's id along, and placing it would hand that
+     * shop — its listings, stock and income — to the placer (audit M6).
+     */
+    protected static void forgetCarriedShop(ShopBlockEntity shopBe) {
+        shopBe.setShopId(null);
+        shopBe.setOwnerUuid(null);
+        shopBe.setAdminShop(false);
     }
 
     protected void ensureShopRecord(

@@ -81,7 +81,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 
 ## Medium
 
-### M1. Expiring system mail permanently deletes escrowed coins and items
+### M1. Expiring system mail permanently deletes escrowed coins and items — coins FIXED in 1.0.11; items need LeDok
 - **Where:** `db/MailSql.java:113` (default expiry `systemExpiryDays`, 7) and `:362-375` (`cleanExpired`
   hard-deletes mail, items and status).
 - **Problem:** These all arrive as expiring system mail:
@@ -95,7 +95,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 - **Fix:** Never expire mail that carries settled coins or items: give it a no-expiry flag or a long expiry, or
   credit the coins to the wallet when it expires. At minimum, log what is destroyed.
 
-### M2. Server-wide stall: unthrottled packets do heavy work on the single database thread
+### M2. Server-wide stall: unthrottled packets do heavy work on the single database thread — FIXED in 1.0.11 (rate limit, write-free balance reads; WAL left for LeDok)
 - **Where:**
   - `network/AuctionNetworking.java:213, 277, 363, 431-432`: every bid, buyout and cancel loads and decodes all
     active auctions (`getActiveAuctions`), and failures load them again in `explainAuctionFailure`.
@@ -112,7 +112,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   - Make `getBalance` read-only (update the name only on join).
   - Use one long-lived connection with `journal_mode=WAL` and `synchronous=NORMAL`.
 
-### M3. Every auction action resyncs the whole market to every online player
+### M3. Every auction action resyncs the whole market to every online player — FIXED in 1.0.11 (viewers only)
 - **Where:** `network/AuctionNetworking.java:92-108`, called after every successful place, bid, buyout and cancel
   and from `/ah`.
 - **Problem:**
@@ -127,7 +127,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   - Read the balance without the upsert.
   - Copy the player list inside `server.execute`.
 
-### M4. Auction `accessMode` is only enforced when the screen opens
+### M4. Auction `accessMode` is only enforced when the screen opens — FIXED in 1.0.11
 - **Where:** `network/AuctionNetworking.java:55-65` (handlers), against `command/AuctionCommand.java:80-89` and
   `block/AuctionBlock.java:75`.
 - **Problem:** Place, bid, buyout and cancel never check `accessMode`, `economy_ld.auction.remote` or distance to
@@ -136,7 +136,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 - **Fix:** Gate each handler on the mode plus the remote permission or a recent Auction Block interaction (position
   and time stored per player).
 
-### M5. A shop's listing count and item NBT are unbounded, so its sync can disconnect visitors
+### M5. A shop's listing count and item NBT are unbounded, so its sync can disconnect visitors — FIXED in 1.0.11 (caps 48 / 16 KB, numbers for LeDok to confirm)
 - **Where:** `network/ShopNetworking.java:172-199` (AddListing parses the client's NBT, with no per-shop cap and no
   rate limit), `network/packet/s2c/ShopListingsSyncS2CPacket.java:51-66` (one packet with every listing's full
   NBT).
@@ -146,7 +146,7 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
   database also grows without bound.
 - **Fix:** Cap listings per shop (config or LuckPerms meta), cap the template's encoded size, and page the sync.
 
-### M6. A shop item carrying block-entity data takes over the shop whose ID it holds
+### M6. A shop item carrying block-entity data takes over the shop whose ID it holds — FIXED in 1.0.11
 - **Where:** `block/ShopBlock.java:150-152, 243-246`; `ShopBlockEntity` doesn't override `onlyOpCanSetNbt()`.
 - **Problem:** `setPlacedBy` keeps any `shop_id` already loaded from the item and upserts it with the placer as
   owner (`ON CONFLICT(id) DO UPDATE SET owner_uuid…`). That reassigns the original shop's listings, stock and sale

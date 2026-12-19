@@ -89,8 +89,11 @@ public class EconomyLdMod implements ModInitializer {
                     });
         });
 
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-                EconomyManager.getInstance().clearAdminMode(handler.player.getUUID()));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            EconomyManager.getInstance().clearAdminMode(handler.player.getUUID());
+            net.ledok.economy_ld.auction.AuctionViewers.closed(handler.player.getUUID());
+            net.ledok.economy_ld.util.ActionLimiter.forget(handler.player.getUUID());
+        });
 
         ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
             // Players are disconnected after SERVER_STOPPING, and disconnect handlers (other mods'

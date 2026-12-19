@@ -359,6 +359,33 @@ public final class MailSql {
     }
 
     /** Deletes expired mail with its items and status; items nobody claimed are lost. */
+    /** One recipient's coins in a mail that expired unclaimed (audit M1). */
+    record ExpiredCoins(long mailId, String playerUuid, long coins) {
+    }
+
+    /**
+     * The coins in expired mail addressed to named players that they never claimed (and didn't delete) — paid to
+     * their wallets before the mail is deleted, instead of vanishing with it. Mail to all players is left out: its
+     * coins were never anyone's in particular.
+     */
+    static java.util.List<ExpiredCoins> unclaimedExpiredCoins(Connection conn) throws SQLException {
+        java.util.List<ExpiredCoins> out = new java.util.ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement("""
+                SELECT m.id, s.player_uuid, m.lc_amount
+                FROM mail m JOIN mail_status s ON s.mail_id = m.id
+                WHERE m.expires_at < ? AND m.audience = 'players' AND m.lc_amount > 0
+                  AND s.claimed_at IS NULL AND s.deleted_at IS NULL
+                """)) {
+            ps.setLong(1, now());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(new ExpiredCoins(rs.getLong(1), rs.getString(2), rs.getLong(3)));
+                }
+            }
+        }
+        return out;
+    }
+
     static void cleanExpired(Connection conn) throws SQLException {
         long now = now();
         for (String table : new String[]{"mail_status", "mail_items"}) {

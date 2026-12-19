@@ -36,9 +36,21 @@ public final class CoinNetworking {
 
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(MoneyBagActionC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handleBag(payload, context.player())));
+                context.server().execute(() -> {
+                    // Only DEPOSIT reaches the database; taking coins out of a bag stays unlimited.
+                    if (payload.action() != MoneyBagActionC2SPacket.Action.DEPOSIT
+                            || net.ledok.economy_ld.util.ActionLimiter.allow(context.player(),
+                            net.ledok.economy_ld.util.ActionLimiter.Kind.PURSE)) {
+                        handleBag(payload, context.player());
+                    }
+                }));
         ServerPlayNetworking.registerGlobalReceiver(PurseC2SPacket.TYPE, (payload, context) ->
-                context.server().execute(() -> handlePurse(payload, context.player())));
+                context.server().execute(() -> {
+                    if (net.ledok.economy_ld.util.ActionLimiter.allow(context.player(),
+                            net.ledok.economy_ld.util.ActionLimiter.Kind.PURSE)) {
+                        handlePurse(payload, context.player());
+                    }
+                }));
         // An open purse shows the balance; any coin deposit or withdrawal (purse, right-click, command,
         // Eden's wallet bar) refreshes it.
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTED.register(started -> server = started);

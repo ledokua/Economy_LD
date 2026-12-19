@@ -78,7 +78,7 @@ public class AdminShopBlock extends ShopBlock {
             }
             return;
         }
-        super.setPlacedBy(level, pos, state, placer, stack);
+        super.setPlacedBy(level, pos, state, placer, stack); // already gives the block a new shop id
         if (level.getBlockEntity(pos) instanceof ShopBlockEntity shopBe) {
             ensureShopRecord(level, pos, shopBe, serverPlayer, true, true);
         }

@@ -7,9 +7,10 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.10. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.11. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
-> default), unclaimed items and coins included; see [Mail](#mail).
+> default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
+> See [Mail](#mail).
 
 Version 1.0.10 · Java 21 · Fabric Loader 0.19.3+ · source and issues at
 [github.com/ledokua/Economy_LD](https://github.com/ledokua/Economy_LD) · Discord **ledokua**.
@@ -280,9 +281,10 @@ and claim it in [Eden_LD](../Eden_LD)'s Mail tab (Economy_LD has no mail screen 
 a kind, a sender, a title and text, any number of items, coins, **extras** (other mods' attachments, such as
 Eden_LD's wardrobe unlocks — see below), and an expiry; staff can write their own in Eden_LD's Moderation window.
 
-> **Mail is permanently deleted when it expires — unclaimed items and coins alike.** Automatic mail stays
-> `mail.systemExpiryDays` (7) days, staff mail up to `mail.maxExpiryDays` (30). The clock is real-world
-> time, not server uptime.
+> **Mail is permanently deleted when it expires, with any unclaimed items.** Unclaimed coins in mail to
+> named players are paid to their wallets first (logged as `MAIL_EXPIRED`); coins in mail to all players
+> go with the mail. Automatic mail stays `mail.systemExpiryDays` (7) days, staff mail up to
+> `mail.maxExpiryDays` (30). The clock is real-world time, not server uptime.
 
 | What arrives by mail | Title |
 |---|---|
@@ -483,6 +485,8 @@ on the next load.
 | `shop.dailyResetTime` | `"05:00"` | When the shop day starts; daily sell limits reset then. An unreadable time falls back to the default |
 | `shop.dailyResetZone` | `"Europe/Kyiv"` | Time zone of the reset time (an IANA id) |
 | `shop.adminSellDailyCoins` | `0` | Most coins one player may earn per shop day selling to admin shops, all together. 0 = no cap. The LuckPerms meta `economy_ld.shop_daily_sell_coins` replaces it per group or player (read while they're online) |
+| `shop.maxListingsPerShop` | `48` | Most listings one shop may hold (1–256). A shop sends all its listings to a visitor in one packet, so this and the next key keep it under the network limit. Shops already above it keep their listings but can't add more |
+| `shop.maxListingItemBytes` | `16384` | Largest item a listing may hold, as its saved data in bytes (1024–32000); heavy books and lore are refused |
 
 Percentages use integer division, so they round down to nothing on small amounts: at the default 5% fee,
 anything listed under 20 LC is listed free.
@@ -566,8 +570,8 @@ that same database.
 
 An honest list of the sharp edges in this version:
 
-- **Expired mail is deleted** with its items and coins, on real-world time, so server downtime counts
-  against it. Players need Eden_LD to read and claim mail.
+- **Expired mail is deleted** with its unclaimed items, on real-world time, so server downtime counts
+  against it (its coins go to the wallet). Players need Eden_LD to read and claim mail.
 - **Coin payouts through the old `give` / `take` (without a type) are not logged.** Mods that switch to the
   logged overloads (1.0.9) show up in `/eco history`; until each one does, its payouts leave no trace there.
 - **An auction with a bid can never be canceled**, by anyone, including operators.
@@ -579,10 +583,12 @@ An honest list of the sharp edges in this version:
   and mail persists, and their shop blocks keep trading into a wallet nobody will spend.
 - **`currency.symbol` only reaches command replies and the FTB Quests reward label.** Everything drawn on
   the client — screens, toasts, coin tooltips — shows the gold coin.
-- **No rate limiting anywhere**, and every auction action rebroadcasts the whole market to every player —
-  fine for a normal server, worth knowing before a very large one.
-- **Auction, bid, buyout and cancel actions are not tied to an open screen**, so `accessMode` only
-  controls who can *open* the auction house, not who can act on it.
+- **Economy actions are rate-limited** to one shop, one auction and one purse action per player per 100 ms;
+  faster packets are dropped. An auction action resends the whole market to everyone who has the auction
+  house open (not to players who don't).
+- **Auction actions need the auction house open**, opened where `accessMode` allows. In `block` mode a player
+  without `economy_ld.auction.remote` must stay within 8 blocks of the Auction Block they used. A client older
+  than 1.0.11 doesn't report closing the screen, so it keeps getting market updates until it leaves.
 - `currency.name` changes nothing; screen wording, such as a shop's "<owner>'s Wares" title, lives in the
   language file.
 

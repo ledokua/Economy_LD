@@ -17,6 +17,12 @@ public class ShopBlockEntity extends BlockEntity {
         super(ModBlocks.SHOP_BLOCK_ENTITY_TYPE, pos, state);
     }
 
+    /** Only operators may place a shop item carrying block-entity data (vanilla's rule for command blocks). */
+    @Override
+    public boolean onlyOpCanSetNbt() {
+        return true;
+    }
+
     public UUID getShopId() {
         return shopId;
     }

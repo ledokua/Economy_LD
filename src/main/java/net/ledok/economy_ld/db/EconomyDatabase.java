@@ -43,6 +43,9 @@ public interface EconomyDatabase {
     /** Atomically takes {@code amount} if the balance covers it; returns false otherwise. */
     CompletableFuture<Boolean> takeBalance(UUID uuid, String username, long amount);
 
+    /** A wallet's balance without creating or touching the wallet row (0 when there is none): a read-only query. */
+    CompletableFuture<Long> peekBalance(UUID uuid);
+
     /** {@link #addBalance} plus its {@code transactions} row (from: none, to: the player), in one transaction. */
     CompletableFuture<Void> addBalanceLogged(UUID uuid, String username, long delta, String type, String note);
 

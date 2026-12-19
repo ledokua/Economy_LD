@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.11 — audit Medium fixes
+
+- **Expired mail pays its unclaimed coins to the wallet** (audit M1). Mail to named players that expires with
+  unclaimed coins now credits them to each recipient (transaction `MAIL_EXPIRED`, note `mail:<id>`) before the
+  mail is deleted. Auction payouts and offline `/pay` no longer vanish after 7 days. Unclaimed *items* are still
+  deleted with the mail; mail to all players is unchanged.
+- **Rate limits and cheaper reads** (audit M2): each player may run one shop, one auction and one purse or money
+  bag action per 100 ms; faster packets are dropped. Reading a balance no longer writes to the database unless
+  the player's name changed.
+- **Market updates only to viewers** (audit M3): an auction action resends the market only to players who have
+  the auction house open, reading their balances without writes; the viewer list is read on the server thread.
+  The client reports closing the screen (new `auction_closed` packet); older clients stay listed until they leave.
+- **`accessMode` is enforced on auction actions** (audit M4): place, bid, buyout and cancel are accepted only from
+  a player who has the auction house open. In `block` mode, without `economy_ld.auction.remote`, they must stay
+  within 8 blocks of the Auction Block they opened it from.
+- **Shop size limits** (audit M5): `shop.maxListingsPerShop` (48) and `shop.maxListingItemBytes` (16384) keep a
+  shop's listing sync under the network limit, so a shop can no longer disconnect its visitors.
+- **A placed shop block is always a new shop** (audit M6): block-entity data carried by the item no longer brings
+  an existing shop's id (and with it that shop) along, and only operators may place shop items with such data.
+
 ## 1.0.10 — audit fixes C1 and H1 (shops)
 
 - **A sale into a listing with no shop behind it is refused** (audit C1). Before, a listing whose shop row was gone
