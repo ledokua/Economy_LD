@@ -13,7 +13,6 @@ import net.ledok.economy_ld.shop.ShopListing;
 import net.ledok.economy_ld.util.CoinText;
 import net.ledok.vectorlib.client.canvas.CanvasGroup;
 import net.ledok.vectorlib.client.canvas.Icons;
-import net.ledok.vectorlib.client.canvas.ItemStackNode;
 import net.ledok.vectorlib.client.canvas.Rect;
 import net.ledok.vectorlib.client.canvas.Shapes;
 import net.ledok.vectorlib.client.canvas.TextNode;
@@ -445,7 +444,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         Flex card = Flex.row().gap(10).padding(Insets.of(12)).alignItems(Align.CENTER)
                 .backgroundFill(t.rowB(), t.hairline(), 1);
         card.sizing(Sizing.fill(), Sizing.content());
-        card.item(new ItemStackNode(stack));
+        card.item(new BadgedItemNode(stack));
         Flex ct = Flex.column().gap(2);
         ct.item(TextNode.of(line1).color(t.ink()));
         ct.item(TextNode.of(line2).color(t.inkDim()).scale(0.8f));
@@ -841,7 +840,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
             add(Shapes.rect(0, 0, width, height)
                     .fill(hovered ? 0x449C7AE8 : 0x22000000)
                     .stroke(hovered ? 0xFFA98BE8 : 0xFF3A4150, 1));
-            add(ItemStackNode.of(stack, (width - 16) / 2, (height - 16) / 2));
+            add(BadgedItemNode.placed(stack, (width - 16) / 2, (height - 16) / 2));
         }
 
         @Override
@@ -975,7 +974,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
     private Flex itemNameCell(Theme t, ItemStack stack, String line1, String line2) {
         Flex cellFlex = Flex.row().gap(6).alignItems(Align.CENTER);
         cellFlex.sizing(Sizing.expand(), Sizing.content());
-        cellFlex.item(new ItemStackNode(stack));
+        cellFlex.item(new BadgedItemNode(stack));
         Flex txt = Flex.column().gap(1);
         txt.sizing(Sizing.expand(), Sizing.content());
         Label name = txt.item(Label.of(40, line1).color(t.ink()));

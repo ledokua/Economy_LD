@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.13 — gear level badge in the shop and auction (suggestion #75)
+
+- With Eden_LD installed, gear in the shop and auction screens shows Eden_LD's level badge ("Lv. N" in the gear tier's
+  color, bottom-left of the icon), as it does in inventory slots: shop listings, shop item cards, the inventory pickers
+  for listing and restocking, auction rows and auction item cards. The badge is Eden_LD's own, looked up by name once:
+  its client API `EdenGearLevelBadgeApi.draw` (Eden_LD 1.3.182+), else `GearLevelBadge.draw` (1.3.134+). So its level,
+  colors and the player's on/off setting (Eden_LD Settings → Appearance) apply. Without Eden_LD, or with an older one, nothing changes.
+- Client only; no packet, config or database change.
+
 ## 1.0.12 — audit Low fixes
 
 Client and server must update together: the shop menu now carries its shop id when it opens.

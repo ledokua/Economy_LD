@@ -11,7 +11,6 @@ import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket;
 import net.ledok.economy_ld.util.CoinText;
 import net.ledok.vectorlib.client.canvas.CanvasGroup;
 import net.ledok.vectorlib.client.canvas.Icons;
-import net.ledok.vectorlib.client.canvas.ItemStackNode;
 import net.ledok.vectorlib.client.canvas.Shapes;
 import net.ledok.vectorlib.client.canvas.TextNode;
 import net.ledok.vectorlib.client.canvas.Theme;
@@ -307,7 +306,7 @@ public class AuctionScreen extends CanvasScreen {
 
         Flex itemCell = Flex.row().gap(6).alignItems(Align.CENTER);
         itemCell.sizing(Sizing.expand(), Sizing.content());
-        itemCell.item(new ItemStackNode(a.itemStack().copyWithCount(a.quantity())));
+        itemCell.item(new BadgedItemNode(a.itemStack().copyWithCount(a.quantity())));
         Flex itemTxt = Flex.column().gap(1);
         itemTxt.sizing(Sizing.expand(), Sizing.content());
         Label nameL = itemTxt.item(Label.of(40, a.itemStack().getHoverName().getString()
@@ -522,7 +521,7 @@ public class AuctionScreen extends CanvasScreen {
         Flex card = Flex.row().gap(10).padding(Insets.of(12)).alignItems(Align.CENTER)
                 .backgroundFill(t.rowB(), t.hairline(), 1);
         card.sizing(Sizing.fill(), Sizing.content());
-        card.item(new ItemStackNode(a.itemStack().copyWithCount(a.quantity())));
+        card.item(new BadgedItemNode(a.itemStack().copyWithCount(a.quantity())));
         Flex ct = Flex.column().gap(2);
         ct.item(TextNode.of(a.itemStack().getHoverName().getString()
                 + (a.quantity() > 1 ? " ×" + a.quantity() : "")).color(t.ink()));
@@ -608,7 +607,7 @@ public class AuctionScreen extends CanvasScreen {
             add(Shapes.rect(0, 0, width, height)
                     .fill(hovered ? 0x44B07820 : 0x18000000)
                     .stroke(hovered ? 0xFFB07820 : 0xFF5A4632, 1));
-            add(ItemStackNode.of(stack, (width - 16) / 2, (height - 16) / 2));
+            add(BadgedItemNode.placed(stack, (width - 16) / 2, (height - 16) / 2));
         }
 
         @Override
@@ -718,7 +717,7 @@ public class AuctionScreen extends CanvasScreen {
         Flex card = Flex.row().gap(10).padding(Insets.of(12)).alignItems(Align.CENTER)
                 .backgroundFill(t.rowB(), t.hairline(), 1);
         card.sizing(Sizing.fill(), Sizing.content());
-        card.item(new ItemStackNode(selectedStack));
+        card.item(new BadgedItemNode(selectedStack));
         Flex ct = Flex.column().gap(2);
         ct.item(TextNode.of(selectedStack.getHoverName().getString()).color(t.ink()));
         ct.item(TextNode.of(I18n.get("economy_ld.screen.auction.dialog.list.taken_note")).color(t.inkDim()).scale(0.75f));

@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.12. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.13. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -622,7 +622,7 @@ two unrelated balances.
 | [NPCs_LD](../NPCs_LD) | optional | Dialog conditions `economy_ld:balance` and `economy_ld:bought`, and a give / take / set balance action |
 | [Duels_LD](../Duels_LD) | optional | Currency rewards for matchmade battles, mailed |
 | [Arenas_LD](../Arenas_LD) | optional | Currency for dungeon, raid and arena runs, and mail as the destination for loot that does not fit or whose owner is offline |
-| [Eden_LD](../Eden_LD) | recommended | The Mail tab where players read and claim mail, and the Moderation window where staff write it. Without it mail is still stored (and expires) but nobody can open it |
+| [Eden_LD](../Eden_LD) | recommended | The Mail tab where players read and claim mail, and the Moderation window where staff write it. Without it mail is still stored (and expires) but nobody can open it. With Eden_LD 1.3.134 or newer, gear in the shop and auction screens shows Eden_LD's level badge ("Lv. N" in its tier color; Eden_LD's Settings → Appearance turns it off) |
 
 The mod uses **no mixins** — it patches no vanilla class, and can only collide with another mod through the
 registry or its own network channels. The metadata accepts any version of Fabric API, LuckPerms, FTB Quests
