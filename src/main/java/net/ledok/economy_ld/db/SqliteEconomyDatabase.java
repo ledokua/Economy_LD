@@ -1,14 +1,33 @@
 package net.ledok.economy_ld.db;
 
+import net.ledok.economy_ld.EconomyLdMod;
+import org.jetbrains.annotations.Nullable;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 
+/**
+ * The SQLite database: one connection, opened on first use and kept until {@link #shutdown()}, in WAL mode with
+ * {@code synchronous=NORMAL} (audit M2). Every query runs on the single database thread, so the connection is never
+ * used by two at once. {@link #connection()} hands out a view of it whose {@code close()} keeps it open: the
+ * try-with-resources blocks stay as they are, and a transaction left open by mistake is rolled back there.
+ *
+ * <p>WAL keeps recent writes in {@code <db>-wal} next to the database until a checkpoint; closing the connection at
+ * shutdown folds them back and removes the file. A copy of the database taken while the server runs must include
+ * {@code -wal} and {@code -shm}.
+ */
 public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
     private final String jdbcUrl;
+    private final Object lock = new Object();
+    private @Nullable Connection shared;
 
     public SqliteEconomyDatabase(Path filePath, ExecutorService executor) {
         super(executor);
@@ -17,16 +36,73 @@ public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
 
     @Override
     protected Connection connection() throws SQLException {
+        synchronized (lock) {
+            if (shared == null || shared.isClosed()) {
+                shared = open();
+            }
+            return borrowed(shared);
+        }
+    }
+
+    private Connection open() throws SQLException {
         Connection conn = DriverManager.getConnection(jdbcUrl);
-        // SQLite ignores FOREIGN KEY clauses unless each connection turns them on: without this, a listing could
-        // be added to (or outlive) a shop that no longer exists. Rows that are already orphaned are left as they are.
-        try (java.sql.Statement statement = conn.createStatement()) {
+        try (Statement statement = conn.createStatement()) {
+            // SQLite ignores FOREIGN KEY clauses unless the connection turns them on: without this, a listing could
+            // be added to (or outlive) a shop that no longer exists. Rows that are already orphaned are left as they are.
             statement.execute("PRAGMA foreign_keys = ON");
+            // Readers don't wait for writers, and a commit no longer syncs the whole file (audit M2).
+            try (ResultSet rs = statement.executeQuery("PRAGMA journal_mode = WAL")) {
+                String mode = rs.next() ? rs.getString(1) : "?";
+                if (!"wal".equalsIgnoreCase(mode)) {
+                    EconomyLdMod.LOGGER.warn("Economy database stays in journal mode '{}' (WAL not available here)", mode);
+                }
+            }
+            statement.execute("PRAGMA synchronous = NORMAL");
+            statement.execute("PRAGMA busy_timeout = 5000");
         } catch (SQLException e) {
             conn.close();
             throw e;
         }
         return conn;
+    }
+
+    /** The shared connection, with a {@code close()} that resets it instead of closing it. */
+    private Connection borrowed(Connection real) {
+        return (Connection) Proxy.newProxyInstance(SqliteEconomyDatabase.class.getClassLoader(),
+                new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                    String name = method.getName();
+                    if (name.equals("close")) {
+                        release(real);
+                        return null;
+                    }
+                    if (name.equals("equals")) {
+                        return proxy == args[0];
+                    }
+                    if (name.equals("hashCode")) {
+                        return System.identityHashCode(proxy);
+                    }
+                    if (name.equals("toString")) {
+                        return "SharedConnection[" + jdbcUrl + "]";
+                    }
+                    try {
+                        return method.invoke(real, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    /** Back to autocommit, so the next caller doesn't inherit a transaction someone left open. */
+    private void release(Connection real) throws SQLException {
+        if (real.isClosed() || real.getAutoCommit()) {
+            return;
+        }
+        EconomyLdMod.LOGGER.warn("Economy database: a transaction was left open; rolled back");
+        try {
+            real.rollback();
+        } finally {
+            real.setAutoCommit(true);
+        }
     }
 
     @Override
@@ -59,8 +135,23 @@ public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
                 """;
     }
 
+    /**
+     * Closes the connection, which checkpoints the WAL into the database file. EconomyManager calls this after the
+     * database thread has finished its queue.
+     */
     @Override
     public CompletableFuture<Void> shutdown() {
+        synchronized (lock) {
+            if (shared != null) {
+                try {
+                    shared.close();
+                } catch (SQLException e) {
+                    return CompletableFuture.failedFuture(e);
+                } finally {
+                    shared = null;
+                }
+            }
+        }
         return CompletableFuture.completedFuture(null);
     }
 }

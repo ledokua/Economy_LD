@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.14 — the audit's open decisions (LeDok 2026-12-24)
+
+No packet change, so a 1.0.13 client still works with a 1.0.14 server, but update the pack too: the new texts (the
+`/eco expired` lines, the restored mail's title) are in the client's language files, and the listing dialog shows
+the new fee only on 1.0.14.
+
+- **Expired mail items are kept for a restore** (M1). Mail to named players still loses its unclaimed items when it
+  expires, but a copy of each item (as stored, so even an item whose mod is gone survives) goes into a new table,
+  `expired_mail_items`, and the server log has one line per mail: who, how many stacks, and the restore command.
+  - `/eco expired <player>` lists the newest 20 items not mailed back yet.
+  - `/eco expired <player> restore` mails them all back, one *Items from expired mail* mail per expired mail, and marks
+    them restored. New permission `economy_ld.admin.expired` (op 2).
+- **SQLite WAL on one connection** (M2). The database opens once and stays open until the server stops, in WAL mode
+  with `synchronous=NORMAL` and a 5 s busy timeout, instead of a new connection per query. A clean stop folds
+  `economy_ld.db-wal` back into the `.db`; a copy taken while the server runs needs the `-wal` and `-shm` files too.
+- **Listing fee on the higher of start price and buyout** (L11). A start of 1 with a high buyout now pays the fee
+  on the buyout. The listing dialog shows the same number.
+- Shop caps stay at 48 listings per shop and 16 KB per listing (M5, confirmed).
+
 ## 1.0.13 — gear level badge in the shop and auction (suggestion #75)
 
 - With Eden_LD installed, gear in the shop and auction screens shows Eden_LD's level badge ("Lv. N" in the gear tier's
@@ -26,7 +45,7 @@ Client and server must update together: the shop menu now carries its shop id wh
   - A bid at or above the buyout price is a buyout at the buyout price.
   - Outbid, refunded and sold notices use the bidder and amounts read inside the transaction.
   - Open auction screens are updated when auctions expire.
-  - The listing fee is unchanged (still on the start price; a balance choice left open).
+  - The listing fee is unchanged (still on the start price; changed in 1.0.14).
 - **Shutdown** (L3): from SERVER_STOPPING new economy actions are refused with a toast, and the server waits up
   to 15 s, while players are still online, for queued database work and its follow-ups (item hand-outs, refunds,
   mail) to finish. Those follow-ups now run on the server thread: once the server is stopping, `server.execute`

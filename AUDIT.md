@@ -27,8 +27,9 @@ and `EconomyManager`, so every finding applies to 1.0.8, the pack's client jar, 
 
 **Totals:** Critical 1, High 1, Medium 6, Low 16.
 
-**Status:** C1 and H1 fixed in 1.0.10, M1–M6 in 1.0.11, the Lows in 1.0.12. Still open: the M1 items, the M2 WAL
-choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player credits (not worth it).
+**Status:** C1 and H1 fixed in 1.0.10, M1–M6 in 1.0.11, the Lows in 1.0.12. LeDok's decisions (2026-12-24), done in
+1.0.14: M1 items deleted but kept for a restore (`/eco expired`), M2 WAL on, M5 caps confirmed, L11 fee on
+max(start, buyout). Still open: L8 for player credits (not worth it).
 
 ---
 
@@ -84,7 +85,7 @@ choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player
 
 ## Medium
 
-### M1. Expiring system mail permanently deletes escrowed coins and items — coins FIXED in 1.0.11; items need LeDok
+### M1. Expiring system mail permanently deletes escrowed coins and items — coins FIXED in 1.0.11; items kept for a restore in 1.0.14
 - **Where:** `db/MailSql.java:113` (default expiry `systemExpiryDays`, 7) and `:362-375` (`cleanExpired`
   hard-deletes mail, items and status).
 - **Problem:** These all arrive as expiring system mail:
@@ -98,7 +99,7 @@ choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player
 - **Fix:** Never expire mail that carries settled coins or items: give it a no-expiry flag or a long expiry, or
   credit the coins to the wallet when it expires. At minimum, log what is destroyed.
 
-### M2. Server-wide stall: unthrottled packets do heavy work on the single database thread — FIXED in 1.0.11 (rate limit, write-free balance reads; WAL left for LeDok)
+### M2. Server-wide stall: unthrottled packets do heavy work on the single database thread — FIXED in 1.0.11 (rate limit, write-free balance reads; WAL in 1.0.14)
 - **Where:**
   - `network/AuctionNetworking.java:213, 277, 363, 431-432`: every bid, buyout and cancel loads and decodes all
     active auctions (`getActiveAuctions`), and failures load them again in `explainAuctionFailure`.
@@ -139,7 +140,7 @@ choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player
 - **Fix:** Gate each handler on the mode plus the remote permission or a recent Auction Block interaction (position
   and time stored per player).
 
-### M5. A shop's listing count and item NBT are unbounded, so its sync can disconnect visitors — FIXED in 1.0.11 (caps 48 / 16 KB, numbers for LeDok to confirm)
+### M5. A shop's listing count and item NBT are unbounded, so its sync can disconnect visitors — FIXED in 1.0.11 (caps 48 / 16 KB, confirmed by LeDok)
 - **Where:** `network/ShopNetworking.java:172-199` (AddListing parses the client's NBT, with no per-shop cap and no
   rate limit), `network/packet/s2c/ShopListingsSyncS2CPacket.java:51-66` (one packet with every listing's full
   NBT).
@@ -246,7 +247,7 @@ choice, the M5 caps, the L11 listing-fee base (all for LeDok), and L8 for player
 - **Fix:** Match only the caller's own auctions (unless admin), refuse ambiguous prefixes, and check the permission
   before going async.
 
-### L11. Auction economy and notification gaps — FIXED in 1.0.12 except the fee base (needs LeDok)
+### L11. Auction economy and notification gaps — FIXED in 1.0.12, the fee base in 1.0.14
 - **Fee on start price only:** the listing fee ignores the buyout price (`network/AuctionNetworking.java:153`), so
   start 1 plus a market-value buyout costs no fee.
 - **Bids above the buyout:** they are accepted (`:211`), which disables BUY NOW and still waits for the timer.

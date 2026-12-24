@@ -31,6 +31,7 @@ public final class MailReasons {
             case "SHOP_REMOVED_STOCK" -> "shop_removed";
             case "UNDELIVERED_ITEMS" -> "undelivered";
             case "UNDELIVERED_EXTRAS" -> "undelivered_extras";
+            case "MAIL_RESTORED" -> "restored";
             case "DUEL_WIN" -> "duel_win";
             case "DUEL_DRAW_REFUND" -> "duel_draw";
             case "DUNGEON_LOOT", "DUNGEON_REWARD" -> "dungeon";

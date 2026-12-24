@@ -729,7 +729,9 @@ public class AuctionScreen extends CanvasScreen {
         Runnable updateFee = () -> {
             if (!startField.invalid()) {
                 int feePercent = AuctionClientState.getListingFeePercent();
-                long feeAmount = (startField.value() * feePercent) / 100L;
+                // As the server charges it: on the higher of start price and buyout (audit L11).
+                long buyout = buyoutField.invalid() ? 0L : buyoutField.value();
+                long feeAmount = (Math.max(startField.value(), buyout) * feePercent) / 100L;
                 feeLabel.text(Component.translatable("economy_ld.screen.auction.dialog.list.fee",
                         CoinText.amount(feeAmount), feePercent));
             } else {

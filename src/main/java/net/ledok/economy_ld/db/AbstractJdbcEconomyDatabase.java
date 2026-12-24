@@ -1072,7 +1072,9 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
             long normalizedStartPrice = Math.max(1L, startPrice);
             int normalizedListingLimit = Math.max(1, maxListings);
             int normalizedFeePercent = Math.max(0, Math.min(100, listingFeePercent));
-            long listingFee = (normalizedStartPrice * normalizedFeePercent) / 100L;
+            // On the higher of start and buyout (audit L11); AuctionNetworking shows the player the same number.
+            long feeBase = buyoutPrice != null && buyoutPrice > normalizedStartPrice ? buyoutPrice : normalizedStartPrice;
+            long listingFee = (Math.min(feeBase, Long.MAX_VALUE / 100L) * normalizedFeePercent) / 100L;
 
             try (Connection conn = connection()) {
                 conn.setAutoCommit(false);
@@ -1750,6 +1752,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         }
                         insertTransaction(conn, "MAIL_EXPIRED", null, player, expired.coins(), "mail:" + expired.mailId());
                     }
+                    // Unclaimed items are deleted too, but a copy is kept so staff can mail them back (audit M1).
+                    MailSql.keepExpiredItems(conn);
                     MailSql.cleanExpired(conn);
                     conn.commit();
                 } catch (SQLException | RuntimeException e) {
@@ -1760,6 +1764,38 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 }
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to clean expired mail", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<List<MailSql.ExpiredItem>> listExpiredMailItems(UUID player, boolean includeRestored, int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return MailSql.listExpiredItems(conn, player, includeRestored, limit);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to list expired mail items", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Integer> restoreExpiredMailItems(UUID player) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    int sent = MailSql.restoreExpiredItems(conn, player);
+                    conn.commit();
+                    return sent;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to restore expired mail items", e);
             }
         }, executor);
     }

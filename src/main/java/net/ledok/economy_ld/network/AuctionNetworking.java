@@ -171,7 +171,9 @@ public final class AuctionNetworking {
         long durationSeconds = Math.max(60L, Math.min(MAX_DURATION_SECONDS, payload.durationSeconds()));
         long expiresAt = (System.currentTimeMillis() / 1000L) + durationSeconds;
         Long buyoutPrice = normalizeBuyout(payload.buyoutPrice(), startPrice, manager.getAuctionConfig_buyoutEnabled());
-        long listingFee = (startPrice * manager.getAuctionConfig_listingFeePercent()) / 100L;
+        // On the higher of start and buyout: a start of 1 with a market-value buyout no longer lists for free (audit L11).
+        long feeBase = buyoutPrice != null ? Math.max(startPrice, buyoutPrice) : startPrice;
+        long listingFee = (feeBase * manager.getAuctionConfig_listingFeePercent()) / 100L;
 
         manager.getEffectiveListingLimit(player.getUUID(), manager.baseListingLimit(player.getUUID()))
                 .thenCompose(limit -> manager.placeAuction(

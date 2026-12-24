@@ -222,6 +222,12 @@ public interface EconomyDatabase {
 
     CompletableFuture<Void> cleanExpiredMail();
 
+    /** Items of a player's mail that expired unclaimed (kept since 1.0.14, audit M1), newest first. */
+    CompletableFuture<List<MailSql.ExpiredItem>> listExpiredMailItems(UUID player, boolean includeRestored, int limit);
+
+    /** Mails every kept, not yet restored item back to the player; how many item stacks were sent. */
+    CompletableFuture<Integer> restoreExpiredMailItems(UUID player);
+
     CompletableFuture<Integer> getEffectiveListingLimit(UUID playerUuid, int defaultLimit);
 
     CompletableFuture<Integer> getAuctionBonusLimit(UUID playerUuid);

@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.13. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.14. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -228,7 +228,8 @@ works is the `auction.accessMode` setting.
 
 **Listing.** Pick an item from your inventory, set a start price, an optional buyout, a quantity and a
 duration of 1, 6, 24 or 48 hours. The items leave your inventory and the **listing fee is charged from your
-wallet immediately** — `start price × listingFeePercent / 100`, 5% by default. The fee is never refunded,
+wallet immediately** — `max(start price, buyout) × listingFeePercent / 100`, 5% by default (the start price alone
+before 1.0.14). The fee is never refunded,
 not on a cancel and not on an unsold expiry, so relisting is a genuine coin sink.
 
 Prices are for the **whole lot**, not per item: 64 items at a start price of 100 sell all 64 for 100 LC,
@@ -269,7 +270,7 @@ than one.
 | Minimum bid | Strictly above the current bid |
 | Durations offered | 1 h / 6 h / 24 h / 48 h (the server accepts 60 seconds to 7 days) |
 | Active listings per player | `auction.defaultMaxListingsPerPlayer` (10), or the LuckPerms meta `economy_ld.auction_max_listings` in its place, plus a per-player bonus; never below 1 |
-| Listing fee | `auction.listingFeePercent` (5%) of the start price, charged at listing time |
+| Listing fee | `auction.listingFeePercent` (5%) of the start price or the buyout, whichever is higher, charged at listing time |
 | Sale tax | `auction.serverTaxPercent` (10%) of the sale, taken out of the seller's proceeds and destroyed |
 | Settlement | Checked every second; each pass keeps draining in transactions of 50 until nothing expired is left, so a server that was offline settles its whole backlog at once on restart |
 
@@ -284,9 +285,11 @@ and claim it in [Eden_LD](../Eden_LD)'s Mail tab (Economy_LD has no mail screen 
 a kind, a sender, a title and text, any number of items, coins, **extras** (other mods' attachments, such as
 Eden_LD's wardrobe unlocks — see below), and an expiry; staff can write their own in Eden_LD's Moderation window.
 
-> **Mail is permanently deleted when it expires, with any unclaimed items.** Unclaimed coins in mail to
-> named players are paid to their wallets first (logged as `MAIL_EXPIRED`); coins in mail to all players
-> go with the mail. Automatic mail stays `mail.systemExpiryDays` (7) days, staff mail up to
+> **Mail is deleted when it expires.** Unclaimed coins in mail to named players are paid to their wallets
+> first (logged as `MAIL_EXPIRED`). Unclaimed items in mail to named players are deleted with it, but since
+> 1.0.14 a copy is kept in `expired_mail_items` and each mail is logged in the server log: staff list them with
+> `/eco expired <player>` and mail them all back with `/eco expired <player> restore`. Coins and items in mail
+> to all players go with the mail. Automatic mail stays `mail.systemExpiryDays` (7) days, staff mail up to
 > `mail.maxExpiryDays` (30). The clock is real-world time, not server uptime.
 
 | What arrives by mail | Title |
@@ -298,6 +301,7 @@ Eden_LD's wardrobe unlocks — see below), and an expiry; staff can write their 
 | Coins a failed deposit gave back | Returned coins |
 | Stock from a removed shop that did not fit in your inventory, or arrived while you were offline | Shop removed |
 | Duels_LD and Arenas_LD rewards | Duel won, Duel draw, Dungeon reward, Raid reward, Arena reward |
+| Items from your expired mail that staff sent back (`/eco expired … restore`) | Items from expired mail |
 | Anything another mod delivers without a known reason | Reward |
 
 Deliveries a player gets in the same server tick for the same topic become **one** mail — a dungeon run's
@@ -323,9 +327,10 @@ Items are never handed to a player who is gone. When a step waits on the databas
 refunded sale or listing, a mail claim — and the player logged out or died meanwhile, the items arrive as an
 *Undelivered items* mail instead.
 
-Storage: three tables in `economy_ld.db` — `mail` (one row per mail; its extras as JSON in the `extras` column,
-added on start to databases from before 1.0.8), `mail_items` (its items) and
-`mail_status` (per player: read, claimed, deleted). A mail to **all players** is stored once; players who
+Storage: four tables in `economy_ld.db` — `mail` (one row per mail; its extras as JSON in the `extras` column,
+added on start to databases from before 1.0.8), `mail_items` (its items),
+`mail_status` (per player: read, claimed, deleted) and `expired_mail_items` (items of expired mail, kept for
+`/eco expired`; restored rows stay, marked with the time). A mail to **all players** is stored once; players who
 join later still get it until it expires. The old `pending_deliveries` table is dropped on start.
 
 ## The screens
@@ -423,6 +428,8 @@ client that cannot receive the toast channel gets the same text as chat instead.
 /eco balance <player>                        read a balance by name, offline included
 /eco adminmode                               toggle admin-shop management for yourself — cleared on disconnect
 /eco history <player> [1-50]                 recent transactions, default 10
+/eco expired <player>                        items of their expired mail that can be mailed back (newest 20)
+/eco expired <player> restore                mail all of them back, one mail per expired mail
 /eco reload                                  re-read config/economy_ld.json (not the database)
 /ah bonus_listing_limit <player> add <n>     grant extra auction slots
 /ah bonus_listing_limit <player> remove <n>  take them away
@@ -450,6 +457,7 @@ and RCON always use the op level. A change applies live: the player's command li
 | `economy_ld.admin.balance` | 2 | `/eco balance` |
 | `economy_ld.admin.adminmode` | 2 | `/eco adminmode` |
 | `economy_ld.admin.history` | 2 | `/eco history` |
+| `economy_ld.admin.expired` | 2 | `/eco expired` |
 | `economy_ld.admin.reload` | 2 | `/eco reload` |
 | `economy_ld.admin.auction_limit` | 2 | `/ah bonus_listing_limit` |
 | `economy_ld.admin.auction_cancel` | 2 | Canceling someone else's auction, by command or from the screen |
@@ -501,7 +509,7 @@ running and shows the error. A missing file is still created with defaults.
 ## Storage and backups
 
 Everything except a shop block's own id, owner UUID and admin flag lives in the database — balances, shops,
-listings, auctions, bids, mail and the transaction log. Nine tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
+listings, auctions, bids, mail and the transaction log. Ten tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
 columns added by later versions are patched in automatically, so upgrading the mod needs no manual SQL.
 
 The data lives in one SQLite file, `<game directory>/economy_ld.db` — the server root on a dedicated server,
@@ -513,12 +521,24 @@ is around 15 MB, since it carries native binaries for every platform. MariaDB su
   swapping in a new world keeps every balance and auction and strands every shop block, and restoring an
   old world onto the current database does the same. With SQLite the backup is the `.db` file, copied with
   the server stopped.
+- **WAL mode (since 1.0.14).** The database runs in SQLite's WAL mode on one connection that stays open: recent
+  writes sit in `economy_ld.db-wal` (with `economy_ld.db-shm`) until SQLite folds them into the `.db`, and a clean
+  stop folds everything back and removes both files. A copy taken while the server runs must include all three
+  files; with the server stopped the `.db` alone is enough. After a crash, keep the `-wal` file next to the `.db`:
+  SQLite replays it on the next start.
+  - *Upgrading from 1.0.13 or older:* the first start switches the existing `economy_ld.db` to WAL in place; no data is
+    rewritten or moved, and the setting is stored in the file, so it stays in WAL from then on. The same start adds the
+    empty `expired_mail_items` table.
+  - *Going back to 1.0.13:* stop the server normally (so `-wal` is folded back and removed), then swap the jar. 1.0.13
+    reads a WAL database as it is. The `expired_mail_items` table stays and is ignored, so items kept there can be
+    restored again after a later upgrade; while 1.0.13 runs, expiring mail loses its items without a copy. To leave
+    WAL as well, run `PRAGMA journal_mode = DELETE;` on the stopped database (e.g. `sqlite3 economy_ld.db`).
 - **Back up before every mod update.** Schema changes are applied in place on first start, with no version
   marker and no rollback; downgrading to an older jar is only safe from a backup taken beforehand.
 - **Two tables grow forever.** Nothing prunes `transactions`, and `auctions` keeps every sold, expired and
   canceled row, because settlement only flips a status column. Indexes on listings by shop, auctions by
   status and end time, and transactions by player keep the lookups fast as they grow. Removing a shop
-  deletes its listings in the same transaction (foreign keys are not enforced on these connections).
+  deletes its listings in the same transaction (foreign keys are also enforced since 1.0.10).
 - **A wallet holds at most 10^15 LC.** Credits stop there, and a single `/eco give`, `/eco set` or quest
   reward above it is refused — far beyond any real economy, but it keeps the arithmetic from overflowing.
 - **A database it cannot open is fatal at startup.** An unwritable `sqlite.file` path stops the server

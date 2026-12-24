@@ -121,6 +121,23 @@ public final class MailSql {
         statement.executeUpdate("CREATE INDEX IF NOT EXISTS mail_expires ON mail (expires_at)");
         // Mail to all players, for the inbox queries (audit L13).
         statement.executeUpdate("CREATE INDEX IF NOT EXISTS mail_audience_expires ON mail (audience, expires_at)");
+        // Items of mail that expired unclaimed, kept so staff can mail them back (/eco expired, audit M1). The item
+        // is stored as it was (base64), so even an item whose mod is gone survives until that mod returns.
+        statement.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS expired_mail_items (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mail_id      INTEGER NOT NULL,
+                    player_uuid  VARCHAR(36) NOT NULL,
+                    mail_kind    VARCHAR(16) NOT NULL,
+                    mail_content TEXT NOT NULL,
+                    slot         INT NOT NULL,
+                    item_nbt     TEXT NOT NULL,
+                    count        INT NOT NULL,
+                    expired_at   BIGINT NOT NULL,
+                    restored_at  BIGINT
+                )
+                """);
+        statement.executeUpdate("CREATE INDEX IF NOT EXISTS expired_mail_items_player ON expired_mail_items (player_uuid, restored_at)");
         // The inbox this replaces (no migration: nothing was published).
         statement.executeUpdate("DROP TABLE IF EXISTS pending_deliveries");
     }
@@ -467,7 +484,6 @@ public final class MailSql {
         return result;
     }
 
-    /** Deletes expired mail with its items and status; items nobody claimed are lost. */
     /** One recipient's coins in a mail that expired unclaimed (audit M1). */
     record ExpiredCoins(long mailId, String playerUuid, long coins) {
     }
@@ -495,6 +511,147 @@ public final class MailSql {
         return out;
     }
 
+    /**
+     * Copies the items of expired mail that named players never claimed into {@code expired_mail_items} and logs
+     * each mail, before {@link #cleanExpired} deletes it (audit M1, LeDok 2026-12-24: delete, but keep a record to
+     * restore from). Mail to all players is left out, as for the coins. Returns how many item stacks were kept.
+     */
+    static int keepExpiredItems(Connection conn) throws SQLException {
+        long now = now();
+        String where = """
+                FROM mail m JOIN mail_status s ON s.mail_id = m.id JOIN mail_items i ON i.mail_id = m.id
+                WHERE m.expires_at < ? AND m.audience = 'players' AND s.claimed_at IS NULL AND s.deleted_at IS NULL
+                """;
+        try (PreparedStatement ps = conn.prepareStatement("SELECT m.id, s.player_uuid, COUNT(*), SUM(i.count), "
+                + "(SELECT username FROM wallets w WHERE w.uuid = s.player_uuid) " + where
+                + " GROUP BY m.id, s.player_uuid")) {
+            ps.setLong(1, now);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String name = rs.getString(5);
+                    EconomyLdMod.LOGGER.info("Economy_LD: mail #{} to {} ({}) expired with {} unclaimed item stack(s), "
+                                    + "{} item(s) in all; deleted, kept in expired_mail_items (/eco expired {} restore)",
+                            rs.getLong(1), name == null ? "?" : name, rs.getString(2), rs.getInt(3), rs.getLong(4),
+                            name == null ? rs.getString(2) : name);
+                }
+            }
+        }
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO expired_mail_items (mail_id, player_uuid, mail_kind, mail_content, slot, item_nbt, count,
+                                                expired_at)
+                SELECT m.id, s.player_uuid, m.kind, m.content, i.slot, i.item_nbt, i.count, m.expires_at
+                """ + where)) {
+            ps.setLong(1, now);
+            return ps.executeUpdate();
+        }
+    }
+
+    /** One kept item of expired mail (audit M1); {@code itemNbt} as stored (base64). */
+    public record ExpiredItem(long id, long mailId, String mailKind, String mailContent, String itemNbt, int count,
+                              long expiredAt, @Nullable Long restoredAt) {
+    }
+
+    /** A player's kept items, newest first; restored ones only when asked. */
+    static List<ExpiredItem> listExpiredItems(Connection conn, UUID player, boolean includeRestored, int limit)
+            throws SQLException {
+        List<ExpiredItem> out = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT id, mail_id, mail_kind, mail_content, item_nbt, count, "
+                + "expired_at, restored_at FROM expired_mail_items WHERE player_uuid = ?"
+                + (includeRestored ? "" : " AND restored_at IS NULL") + " ORDER BY expired_at DESC, id DESC LIMIT ?")) {
+            ps.setString(1, player.toString());
+            ps.setInt(2, Math.max(1, limit));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    long restored = rs.getLong(8);
+                    out.add(new ExpiredItem(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4),
+                            rs.getString(5), rs.getInt(6), rs.getLong(7), rs.wasNull() ? null : restored));
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Mails a player's kept items back, one new system mail per expired mail (so each fits the item limit it had), with
+     * the items copied as stored, and marks them restored. Inside the caller's transaction. Returns the stacks sent.
+     */
+    static int restoreExpiredItems(Connection conn, UUID player) throws SQLException {
+        record Kept(long rowId, String itemNbt, int count) {
+        }
+        Map<Long, List<Kept>> byMail = new java.util.LinkedHashMap<>(); // expired mail id -> its kept items
+        try (PreparedStatement ps = conn.prepareStatement("SELECT id, mail_id, item_nbt, count FROM expired_mail_items "
+                + "WHERE player_uuid = ? AND restored_at IS NULL ORDER BY mail_id, slot, id")) {
+            ps.setString(1, player.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    byMail.computeIfAbsent(rs.getLong(2), k -> new ArrayList<>())
+                            .add(new Kept(rs.getLong(1), rs.getString(3), rs.getInt(4)));
+                }
+            }
+        }
+        if (byMail.isEmpty()) {
+            return 0;
+        }
+        long now = now();
+        String reason = "MAIL_RESTORED";
+        int sent = 0;
+        for (Map.Entry<Long, List<Kept>> entry : byMail.entrySet()) {
+            long id;
+            try (PreparedStatement ps = conn.prepareStatement("""
+                    INSERT INTO mail (kind, sender_name, sender_uuid, content, lc_amount, audience, audience_note,
+                                      created_at, expires_at, extras)
+                    VALUES (?, ?, NULL, ?, 0, 'players', '', ?, ?, ?)
+                    """)) {
+                ps.setString(1, MailReasons.kind(reason).name());
+                ps.setString(2, MailReasons.sender(reason));
+                ps.setString(3, MailReasons.content(reason).toJson());
+                ps.setLong(4, now);
+                ps.setLong(5, now + systemExpirySeconds);
+                ps.setString(6, MailExtras.toJson(List.of()));
+                ps.executeUpdate();
+            }
+            try (Statement st = conn.createStatement(); ResultSet keys = st.executeQuery("SELECT last_insert_rowid()")) {
+                if (!keys.next() || keys.getLong(1) <= 0) {
+                    throw new SQLException("No id for the restored mail");
+                }
+                id = keys.getLong(1);
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO mail_items (mail_id, slot, item_nbt, count) VALUES (?, ?, ?, ?)")) {
+                int slot = 0;
+                for (Kept item : entry.getValue()) {
+                    ps.setLong(1, id);
+                    ps.setInt(2, slot++);
+                    ps.setString(3, item.itemNbt());
+                    ps.setInt(4, item.count());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT OR IGNORE INTO mail_status (mail_id, player_uuid) VALUES (?, ?)")) {
+                ps.setLong(1, id);
+                ps.setString(2, player.toString());
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE expired_mail_items SET restored_at = ? WHERE id = ?")) {
+                for (Kept item : entry.getValue()) {
+                    ps.setLong(1, now);
+                    ps.setLong(2, item.rowId());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            sent += entry.getValue().size();
+            EconomyLdMod.LOGGER.info("Economy_LD: restored {} item stack(s) of expired mail #{} to {} as mail #{}",
+                    entry.getValue().size(), entry.getKey(), player, id);
+        }
+        MailNotifier.markChanged(player);
+        return sent;
+    }
+
+    /** Deletes expired mail with its items and status; run {@link #keepExpiredItems} first. */
     static void cleanExpired(Connection conn) throws SQLException {
         long now = now();
         for (String table : new String[]{"mail_status", "mail_items"}) {

@@ -89,6 +89,14 @@ public final class EcoAdminCommand {
                                                 StringArgumentType.getString(ctx, "player"),
                                                 com.mojang.brigadier.arguments.IntegerArgumentType.getInteger(ctx, "count")
                                         )))))
+                .then(Commands.literal("expired")
+                        .requires(source -> PermissionHelper.check(source, "economy_ld.admin.expired", 2))
+                        .then(Commands.argument("player", StringArgumentType.string())
+                                .suggests(KNOWN_PLAYERS)
+                                .executes(ctx -> expiredList(ctx.getSource(), StringArgumentType.getString(ctx, "player")))
+                                .then(Commands.literal("restore")
+                                        .executes(ctx -> expiredRestore(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "player"))))))
                 .then(Commands.literal("reload")
                         .requires(source -> PermissionHelper.check(source, "economy_ld.admin.reload", 2))
                         .executes(ctx -> reload(ctx.getSource()))));
@@ -268,6 +276,72 @@ public final class EcoAdminCommand {
                     ), false);
                 }));
         return 1;
+    }
+
+    /** The items of a player's mail that expired unclaimed and can still be mailed back (audit M1). */
+    private static int expiredList(CommandSourceStack source, String username) {
+        KnownPlayers.resolve(source, username)
+                .thenCompose(target -> EconomyManager.getInstance().mailDatabase()
+                        .listExpiredMailItems(target.uuid(), false, 20))
+                .whenComplete((items, error) -> EconomyManager.onServer(source.getServer(), () -> {
+                    if (error != null) {
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.expired.error");
+                        return;
+                    }
+                    if (items.isEmpty()) {
+                        source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.empty", username), false);
+                        return;
+                    }
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.header", username,
+                            items.size()), false);
+                    java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter
+                            .ofPattern("dd.MM HH:mm")
+                            .withZone(java.time.ZoneId.systemDefault());
+                    for (var item : items) {
+                        String when = fmt.format(java.time.Instant.ofEpochSecond(item.expiredAt()));
+                        Component name = itemName(source, item.itemNbt());
+                        source.sendSuccess(() -> Component.literal("[" + when + "] mail #" + item.mailId() + ": "
+                                + item.count() + " × ").append(name), false);
+                    }
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.hint", username), false);
+                }));
+        return 1;
+    }
+
+    private static int expiredRestore(CommandSourceStack source, String username) {
+        if (!EconomyManager.getInstance().isAcceptingActions()) {
+            source.sendFailure(Component.translatable("economy_ld.toast.stopping.body"));
+            return 0;
+        }
+        KnownPlayers.resolve(source, username)
+                .thenCompose(target -> EconomyManager.getInstance().mailDatabase().restoreExpiredMailItems(target.uuid()))
+                .whenComplete((sent, error) -> EconomyManager.onServer(source.getServer(), () -> {
+                    if (error != null) {
+                        KnownPlayers.sendFailure(source, error, username, "economy_ld.command.eco.expired.error");
+                        return;
+                    }
+                    if (sent == 0) {
+                        source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.empty", username), false);
+                        return;
+                    }
+                    source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.restored", sent,
+                            username), true);
+                }));
+        return 1;
+    }
+
+    /** A kept item's name for the list; its stored text when it can't be read (its mod is missing). */
+    private static Component itemName(CommandSourceStack source, String encoded) {
+        try {
+            net.minecraft.world.item.ItemStack stack = net.ledok.economy_ld.util.ItemStackSerializationUtil
+                    .fromBase64(encoded, source.getServer().registryAccess());
+            if (stack != null && !stack.isEmpty()) {
+                return stack.getHoverName();
+            }
+        } catch (RuntimeException ignored) {
+            // shown as unreadable below
+        }
+        return Component.translatable("economy_ld.command.eco.expired.unreadable");
     }
 
     private static int reload(CommandSourceStack source) {
