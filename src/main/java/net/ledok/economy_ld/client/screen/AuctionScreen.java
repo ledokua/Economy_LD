@@ -724,8 +724,9 @@ public class AuctionScreen extends CanvasScreen {
         card.item(ct);
         panel.item(card);
 
+        // Wrapped to the panel's inner width (480 - 2 × 14): the fee line runs past the edge in one line (1.0.15).
         TextNode feeLabel = TextNode.of(I18n.get("economy_ld.screen.auction.dialog.list.fee_hint"))
-                .color(t.inkDim()).scale(0.8f);
+                .color(t.inkDim()).scale(0.8f).maxWidth(450);
         Runnable updateFee = () -> {
             if (!startField.invalid()) {
                 int feePercent = AuctionClientState.getListingFeePercent();

@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.14. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.15. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).

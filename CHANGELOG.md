@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.15 — fee line wraps
+
+- The listing fee line in the auction's new-listing window wraps to the window's width instead of running past its
+  right edge (found on TEST at 1920×1080 with 1.0.14's longer text, English and Ukrainian). Client only.
+
 ## 1.0.14 — the audit's open decisions (LeDok 2026-12-24)
 
 No packet change, so a 1.0.13 client still works with a 1.0.14 server, but update the pack too: the new texts (the
