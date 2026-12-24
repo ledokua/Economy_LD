@@ -177,6 +177,19 @@ public final class EconomyMail {
         return EconomyManager.getInstance().mailDatabase().sendMail(draft);
     }
 
+    /**
+     * Sends a mail at most once per {@code paymentId} (1.0.16): the mail and the id are stored together; with an id
+     * already recorded for a mail, nothing is sent and that mail's id comes back with {@code alreadySent} true. An id
+     * recorded for a give or take fails the future. Same id rules as {@code EconomyManager.give(…, paymentId)}.
+     */
+    public static CompletableFuture<net.ledok.economy_ld.api.MailSendResult> send(MailDraft draft, String paymentId) {
+        IllegalArgumentException bad = EconomyManager.checkPaymentId(paymentId);
+        if (bad != null) {
+            return CompletableFuture.failedFuture(bad);
+        }
+        return EconomyManager.getInstance().mailDatabase().sendMailOnce(draft, paymentId);
+    }
+
     /** A player's mail, newest first. */
     public static CompletableFuture<List<Mail>> list(UUID player) {
         return EconomyManager.getInstance().mailDatabase().listMail(player);

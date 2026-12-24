@@ -66,6 +66,20 @@ public interface EconomyDatabase {
      */
     CompletableFuture<Boolean> takeBalanceLogged(UUID uuid, String username, long amount, String type, String note);
 
+    /**
+     * {@link #addBalanceLogged} applied once per {@code paymentId} (1.0.16): balance, transactions row and id in one
+     * transaction; a recorded id changes nothing (ALREADY_APPLIED, or CONFLICT when it was for something else).
+     */
+    CompletableFuture<net.ledok.economy_ld.api.PaymentResult> addBalanceOnce(UUID uuid, String username, long amount,
+                                                                             String type, String note, String paymentId);
+
+    /** {@link #takeBalanceLogged} applied once per {@code paymentId}; short funds record nothing (1.0.16). */
+    CompletableFuture<net.ledok.economy_ld.api.PaymentResult> takeBalanceOnce(UUID uuid, String username, long amount,
+                                                                              String type, String note, String paymentId);
+
+    /** A recorded payment id, or empty (1.0.16). */
+    CompletableFuture<Optional<net.ledok.economy_ld.api.PaymentRecord>> findPayment(String paymentId);
+
     CompletableFuture<List<TopBalance>> getTopBalances(int limit);
 
     CompletableFuture<List<TransactionEntry>> getTransactionHistory(UUID uuid, int limit);
@@ -194,6 +208,10 @@ public interface EconomyDatabase {
 
     /** Stores a mail for its recipients; the new id, or -1 when it reaches nobody. */
     CompletableFuture<Long> sendMail(net.ledok.economy_ld.mail.MailDraft draft);
+
+    /** {@link #sendMail} once per {@code paymentId}: a recorded id returns its mail, nothing sent (1.0.16). */
+    CompletableFuture<net.ledok.economy_ld.api.MailSendResult> sendMailOnce(net.ledok.economy_ld.mail.MailDraft draft,
+                                                                            String paymentId);
 
     /** A player's mail, newest first (expired, deleted and other players' mail left out). */
     CompletableFuture<List<net.ledok.economy_ld.mail.Mail>> listMail(UUID player);

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.16 — payment ids: a retried payment is booked once (Duels_LD M-6)
+
+- New API for mods that retry a payment when they can't tell whether it went through (LeDok 2026-12-24):
+  `EconomyManager.give(uuid, name, amount, type, note, paymentId)` and `take(…, paymentId)` return a
+  `PaymentResult` (`APPLIED`, `ALREADY_APPLIED`, `INSUFFICIENT_FUNDS`, `CONFLICT`); `EconomyMail.send(draft, paymentId)`
+  returns a `MailSendResult`; `EconomyManager.findPayment(paymentId)` looks an id up (`isPaymentApplied(paymentId)` for a plain yes/no). The balance change, its
+  `transactions` row and the id (or the mail and the id) are written in one database transaction, so a repeat changes
+  nothing. A take refused for short funds records nothing. Ids are 1–128 characters, one id space for all three, kept
+  forever in the new table `payment_ids`.
+- The calls without an id are unchanged. Server only (no packet or client change).
+
 ## 1.0.15 — fee line wraps
 
 - The listing fee line in the auction's new-listing window wraps to the window's width instead of running past its

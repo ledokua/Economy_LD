@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.15. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.16. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -509,7 +509,7 @@ running and shows the error. A missing file is still created with defaults.
 ## Storage and backups
 
 Everything except a shop block's own id, owner UUID and admin flag lives in the database — balances, shops,
-listings, auctions, bids, mail and the transaction log. Ten tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
+listings, auctions, bids, mail and the transaction log. Eleven tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
 columns added by later versions are patched in automatically, so upgrading the mod needs no manual SQL.
 
 The data lives in one SQLite file, `<game directory>/economy_ld.db` — the server root on a dedicated server,
@@ -670,6 +670,10 @@ eco.take(uuid, username, amount)                     // CompletableFuture<Boolea
 eco.give(uuid, username, amount, "RAID_REWARD", "arenas_ld:void_blossom · nightmare · Lv 40")
                                                      // 1.0.9: credit + transactions row in one DB transaction
 eco.take(uuid, username, amount, "WAGER", "duel stake") // 1.0.9: debit + row; false (no row) if funds are short
+eco.give(uuid, username, amount, "DUEL_WIN", note, "duels:wager:<nonce>:give")  // 1.0.16: applied once per id
+eco.take(uuid, username, amount, "WAGER", note, "duels:wager:<nonce>:take")     //   → CompletableFuture<PaymentResult>
+eco.findPayment("duels:wager:<nonce>:give")          // CompletableFuture<Optional<PaymentRecord>>
+eco.isPaymentApplied("duels:wager:<nonce>:give")     // CompletableFuture<Boolean>
 eco.logTransaction(type, fromUuid, toUuid, amount, note) // a row on its own (no balance change)
 eco.set(uuid, username, balance)
 eco.transfer(fromUuid, fromName, toUuid, toName, amount)
@@ -679,6 +683,7 @@ eco.deliverItem(uuid, stack, quantity, "MY_MOD_REWARD")
 // Full mail: title and text (per language, or lang keys), items, coins, expiry, recipients.
 EconomyMail.send(MailDraft.builder(MailKind.REWARD, MailContent.translated("mymod.mail.title", "mymod.mail.body", List.of()))
         .sender("mymod.mail.sender", null).items(attachments).coins(250).expiresInDays(7).to(uuid).build());
+EconomyMail.send(draft, "mymod:reward:<id>");      // 1.0.16: once per id → MailSendResult(mailId, alreadySent)
 EconomyMail.list(uuid); EconomyMail.claim(player, id); EconomyMail.claimAll(player); EconomyMail.recall(id);
 EconomyEvents.MAIL_CHANGED.add(player -> { … });      // someone's mail changed (null = everyone's)
 
@@ -721,6 +726,17 @@ CurrencyFormatter.format(amount);                    // "1,250 LC", with the con
 - `COINS_MOVED` fires on the server thread after a coin deposit or withdrawal has committed — from a
   right-click, a command or a wallet bar. It is not a general balance-changed event: shop, auction and
   `/pay` money does not fire it, so consumers that need a live balance otherwise keep their own cache.
+- **Payment ids (1.0.16)** make a retry safe when you can't tell whether a payment went through (a timeout, an
+  exception, a restart). The give/take overloads with a `paymentId` write the balance change, its `transactions` row
+  and the id in one database transaction; `EconomyMail.send(draft, paymentId)` stores the mail and the id together.
+  Calling again with the same id changes nothing: `ALREADY_APPLIED` (a mail: its first id, `alreadySent` true). A mail
+  that reaches nobody (id -1) records nothing, like a refused take.
+  `INSUFFICIENT_FUNDS` (take) records nothing, so a later retry is judged fresh. `CONFLICT`: the id is recorded for
+  another player, amount, kind or type, and nothing changes; a mail with a give/take's id fails its future. A failed
+  future means all or nothing was committed, so retrying with the same id is safe. Ids are 1–128 characters, one space
+  for give, take and mail, namespaced by you (`"mymod:…"`), and kept forever in `payment_ids`.
+  `findPayment(id)` returns a `PaymentRecord` (kind, player, amount asked, amount applied — a give can be clipped by
+  the wallet cap — type, mail id or -1, time). All four types are in `net.ledok.economy_ld.api`.
 - **Deliveries need a reason code.** It picks the mail's title and groups deliveries: `DUEL_WIN`,
   `DUEL_DRAW_REFUND`, `DUNGEON_*`, `RAID_*`, `ARENA_*` and `PLAYER_PAYMENT:<name>` have their own titles;
   anything else is a *Reward*, and a blank code becomes `EXTERNAL_DELIVERY`. `deliverItem` ignores the

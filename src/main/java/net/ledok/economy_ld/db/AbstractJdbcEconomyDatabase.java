@@ -1,5 +1,9 @@
 package net.ledok.economy_ld.db;
 
+import net.ledok.economy_ld.api.MailSendResult;
+import net.ledok.economy_ld.api.PaymentKind;
+import net.ledok.economy_ld.api.PaymentRecord;
+import net.ledok.economy_ld.api.PaymentResult;
 import net.ledok.economy_ld.auction.AuctionBidResult;
 import net.ledok.economy_ld.auction.AuctionBuyoutResult;
 import net.ledok.economy_ld.auction.AuctionRecord;
@@ -10,6 +14,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
+import org.jetbrains.annotations.Nullable;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -130,6 +135,19 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         )
                         """);
                 statement.executeUpdate(transactionsSchema());
+                // 1.0.16: payment ids, so another mod's retried give / take / mail is applied once. Kept forever.
+                statement.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS payment_ids (
+                            payment_id  VARCHAR(128) PRIMARY KEY,
+                            kind        VARCHAR(8) NOT NULL,
+                            player_uuid VARCHAR(36),
+                            amount      BIGINT NOT NULL,
+                            applied     BIGINT NOT NULL,
+                            type        VARCHAR(16) NOT NULL,
+                            mail_id     BIGINT NOT NULL DEFAULT -1,
+                            applied_at  BIGINT NOT NULL
+                        )
+                        """);
                 // Lookups that run on every shop open, every expiry pass (each second) and every
                 // history query; without them each one scans a table that only grows.
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_listings_shop ON shop_listings (shop_id)");
@@ -334,6 +352,173 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 }
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to add balance for uuid=" + uuid, e);
+            }
+        }, executor);
+    }
+
+    // ---------------------------------------------------------------- payment ids (1.0.16)
+
+    private static @Nullable PaymentRecord readPayment(Connection conn, String paymentId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT kind, player_uuid, amount, applied, type, mail_id, "
+                + "applied_at FROM payment_ids WHERE payment_id = ?")) {
+            ps.setString(1, paymentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                String player = rs.getString(2);
+                return new PaymentRecord(paymentId, PaymentKind.valueOf(rs.getString(1)),
+                        player == null ? null : UUID.fromString(player), rs.getLong(3), rs.getLong(4), rs.getString(5),
+                        rs.getLong(6), rs.getLong(7));
+            }
+        }
+    }
+
+    private static void insertPayment(Connection conn, PaymentRecord record) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("INSERT INTO payment_ids (payment_id, kind, player_uuid, amount, "
+                + "applied, type, mail_id, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")) {
+            ps.setString(1, record.paymentId());
+            ps.setString(2, record.kind().name());
+            ps.setString(3, record.player() == null ? null : record.player().toString());
+            ps.setLong(4, record.amount());
+            ps.setLong(5, record.applied());
+            ps.setString(6, record.type());
+            ps.setLong(7, record.mailId());
+            ps.setLong(8, record.appliedAt());
+            ps.executeUpdate();
+        }
+    }
+
+    /** ALREADY_APPLIED when the recorded id is this same give/take, else CONFLICT. */
+    private static PaymentResult repeat(PaymentRecord recorded, PaymentKind kind, UUID uuid, long amount, String type) {
+        boolean same = recorded.kind() == kind && uuid.equals(recorded.player()) && recorded.amount() == amount
+                && recorded.type().equals(type);
+        return same ? PaymentResult.ALREADY_APPLIED : PaymentResult.CONFLICT;
+    }
+
+    @Override
+    public CompletableFuture<PaymentResult> addBalanceOnce(UUID uuid, String username, long amount, String type,
+                                                           @Nullable String note, String paymentId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    PaymentRecord recorded = readPayment(conn, paymentId);
+                    if (recorded != null) {
+                        conn.commit();
+                        return repeat(recorded, PaymentKind.GIVE, uuid, amount, type);
+                    }
+                    upsertWallet(conn, uuid, username);
+                    long before = walletBalance(conn, uuid);
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE wallets SET username = ?, balance = MIN(balance + ?, 1000000000000000) WHERE uuid = ?")) {
+                        ps.setString(1, username);
+                        ps.setLong(2, amount);
+                        ps.setString(3, uuid.toString());
+                        ps.executeUpdate();
+                    }
+                    long applied = walletBalance(conn, uuid) - before;
+                    insertTransaction(conn, type, null, uuid, applied, note);
+                    insertPayment(conn, new PaymentRecord(paymentId, PaymentKind.GIVE, uuid, amount, applied, type, -1L,
+                            System.currentTimeMillis() / 1000L));
+                    conn.commit();
+                    return PaymentResult.APPLIED;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to add balance for uuid=" + uuid + " (payment " + paymentId + ")", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<PaymentResult> takeBalanceOnce(UUID uuid, String username, long amount, String type,
+                                                            @Nullable String note, String paymentId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    PaymentRecord recorded = readPayment(conn, paymentId);
+                    if (recorded != null) {
+                        conn.commit();
+                        return repeat(recorded, PaymentKind.TAKE, uuid, amount, type);
+                    }
+                    upsertWallet(conn, uuid, username);
+                    boolean taken;
+                    try (PreparedStatement ps = conn.prepareStatement(
+                            "UPDATE wallets SET balance = balance - ? WHERE uuid = ? AND balance >= ?")) {
+                        ps.setLong(1, amount);
+                        ps.setString(2, uuid.toString());
+                        ps.setLong(3, amount);
+                        taken = ps.executeUpdate() > 0;
+                    }
+                    if (!taken) {
+                        conn.commit(); // the wallet row only; the id stays free for a later retry
+                        return PaymentResult.INSUFFICIENT_FUNDS;
+                    }
+                    insertTransaction(conn, type, uuid, null, amount, note);
+                    insertPayment(conn, new PaymentRecord(paymentId, PaymentKind.TAKE, uuid, amount, amount, type, -1L,
+                            System.currentTimeMillis() / 1000L));
+                    conn.commit();
+                    return PaymentResult.APPLIED;
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to take balance for uuid=" + uuid + " (payment " + paymentId + ")", e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<Optional<PaymentRecord>> findPayment(String paymentId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return Optional.ofNullable(readPayment(conn, paymentId));
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to look up payment " + paymentId, e);
+            }
+        }, executor);
+    }
+
+    @Override
+    public CompletableFuture<MailSendResult> sendMailOnce(net.ledok.economy_ld.mail.MailDraft draft, String paymentId) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                conn.setAutoCommit(false);
+                try {
+                    PaymentRecord recorded = readPayment(conn, paymentId);
+                    if (recorded != null) {
+                        conn.commit();
+                        if (recorded.kind() != PaymentKind.MAIL) {
+                            throw new IllegalStateException("Payment id " + paymentId + " is already used for a "
+                                    + recorded.kind());
+                        }
+                        return new MailSendResult(recorded.mailId(), true);
+                    }
+                    long id = MailSql.insert(conn, draft);
+                    if (id > 0) {
+                        UUID first = draft.toAll() || draft.recipients().isEmpty() ? null : draft.recipients().get(0);
+                        insertPayment(conn, new PaymentRecord(paymentId, PaymentKind.MAIL, first, draft.coins(),
+                                draft.coins(), draft.kind().name(), id, System.currentTimeMillis() / 1000L));
+                    }
+                    conn.commit();
+                    return new MailSendResult(id, false);
+                } catch (SQLException | RuntimeException e) {
+                    conn.rollback();
+                    throw e;
+                } finally {
+                    conn.setAutoCommit(true);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to send mail (payment " + paymentId + ")", e);
             }
         }, executor);
     }

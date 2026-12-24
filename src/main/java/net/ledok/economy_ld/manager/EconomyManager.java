@@ -364,6 +364,73 @@ public final class EconomyManager {
         return requireDatabase().takeBalanceLogged(uuid, username, amount, logType(type), logNote(note));
     }
 
+    /**
+     * {@link #give(UUID, String, long, String, String)} applied at most once per {@code paymentId} (1.0.16), for callers
+     * that retry when they can't tell whether a payment went through. The credit, its {@code transactions} row and the id
+     * are written in one database transaction. Calling again with the same id changes nothing and returns
+     * {@link net.ledok.economy_ld.api.PaymentResult#ALREADY_APPLIED}, or {@code CONFLICT} when the id was recorded for
+     * another player, amount, kind or type. {@code paymentId}: 1–128 characters, namespaced by the caller
+     * ({@code "mymod:reward:<id>"}); one id space for give, take and {@code EconomyMail.send(draft, id)}, kept forever.
+     */
+    public CompletableFuture<net.ledok.economy_ld.api.PaymentResult> give(UUID uuid, String username, long amount,
+                                                                          String type, @Nullable String note,
+                                                                          String paymentId) {
+        if (amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        if (amount > EconomyDatabase.MAX_BALANCE) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be at most " + EconomyDatabase.MAX_BALANCE));
+        }
+        IllegalArgumentException bad = checkPaymentId(paymentId);
+        if (bad != null) {
+            return CompletableFuture.failedFuture(bad);
+        }
+        return requireDatabase().addBalanceOnce(uuid, username, amount, logType(type), logNote(note), paymentId);
+    }
+
+    /**
+     * {@link #take(UUID, String, long, String, String)} applied at most once per {@code paymentId} (1.0.16); rules as in
+     * {@link #give(UUID, String, long, String, String, String)}. Too little money returns {@code INSUFFICIENT_FUNDS} and
+     * records nothing, so a later call with the same id is judged fresh.
+     */
+    public CompletableFuture<net.ledok.economy_ld.api.PaymentResult> take(UUID uuid, String username, long amount,
+                                                                          String type, @Nullable String note,
+                                                                          String paymentId) {
+        if (amount <= 0) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("Amount must be greater than 0"));
+        }
+        IllegalArgumentException bad = checkPaymentId(paymentId);
+        if (bad != null) {
+            return CompletableFuture.failedFuture(bad);
+        }
+        return requireDatabase().takeBalanceOnce(uuid, username, amount, logType(type), logNote(note), paymentId);
+    }
+
+    /** A recorded payment id (give, take or mail), or empty when it was never applied (1.0.16). */
+    public CompletableFuture<java.util.Optional<net.ledok.economy_ld.api.PaymentRecord>> findPayment(String paymentId) {
+        IllegalArgumentException bad = checkPaymentId(paymentId);
+        if (bad != null) {
+            return CompletableFuture.failedFuture(bad);
+        }
+        return requireDatabase().findPayment(paymentId);
+    }
+
+    /** Whether a payment id was applied (give, take or mail), for a restart or a failed future (1.0.16). */
+    public CompletableFuture<Boolean> isPaymentApplied(String paymentId) {
+        return findPayment(paymentId).thenApply(java.util.Optional::isPresent);
+    }
+
+    /** Null when {@code paymentId} is usable: 1 to 128 characters, not blank. */
+    public static @Nullable IllegalArgumentException checkPaymentId(@Nullable String paymentId) {
+        if (paymentId == null || paymentId.isBlank()) {
+            return new IllegalArgumentException("Payment id must not be blank");
+        }
+        if (paymentId.length() > 128) {
+            return new IllegalArgumentException("Payment id must be at most 128 characters");
+        }
+        return null;
+    }
+
     /** A transaction type as stored: trimmed, upper case, at most 16 characters; "EXTERNAL" when blank. */
     static String logType(@Nullable String type) {
         String t = type == null ? "" : type.trim().toUpperCase(java.util.Locale.ROOT);
