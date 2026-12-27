@@ -70,14 +70,10 @@ needs a README pass too.
       nothing; only `currency.symbol` is shown.
 - [x] **Shop protection** (2026-10-10) — only the owner or `economy_ld.admin.shop.break` breaks a shop,
       explosions and withers can't, and removed stock goes to the owner's inventory or mail.
-- [ ] **No player-facing history.** `/eco history` is operator-only, so a shop owner cannot audit their
-      own sales.
-- [ ] **Server branding in defaults** — the shop screen title is "LeDok's Wares".
-- [ ] **Database housekeeping** — `transactions` and `auctions` still grow forever (pruning is a policy
-      call). Done 2026-10-10: indexes, and shop removal deletes its listings. Old orphaned listings from
-      earlier versions are left in place.
-- [ ] **Single player shares one economy across all worlds** — the database file lives in the game
-      directory, not the world save. Moving it into the world folder would give each world its own economy.
+- [x] **Player-facing history** (1.0.18) — SALES in a player shop shows its owner the newest trades.
+- [x] **Database housekeeping** (1.0.18) — `transactions` and `shop_sales` older than `history.keepDays` (40) days are
+      deleted. Finished `auctions` rows are kept on purpose (not decided). Old orphaned listings are left in place.
+- [x] **One economy per single-player world** (1.0.12) — the database lives in the world's save folder.
 
 ## Coins
 

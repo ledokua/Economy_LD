@@ -240,6 +240,21 @@ public interface EconomyDatabase {
 
     CompletableFuture<Void> cleanExpiredMail();
 
+    /** A player shop's newest trades and what it earned and paid since {@code totalsSince} (epoch seconds). */
+    CompletableFuture<ShopSales> getShopSales(UUID shopId, int limit, long totalsSince);
+
+    record ShopSales(List<net.ledok.economy_ld.shop.ShopSale> sales, long earned, long paid) {
+    }
+
+    /**
+     * Deletes up to {@code limit} rows each of {@code transactions} and {@code shop_sales} written before
+     * {@code beforeSeconds} (epoch seconds), oldest first; how many went from each. Nothing else is touched.
+     */
+    CompletableFuture<PrunedHistory> pruneHistory(long beforeSeconds, int limit);
+
+    record PrunedHistory(int transactions, int shopSales) {
+    }
+
     /** Items of a player's mail that expired unclaimed (kept since 1.0.14, audit M1), newest first. */
     CompletableFuture<List<MailSql.ExpiredItem>> listExpiredMailItems(UUID player, boolean includeRestored, int limit);
 

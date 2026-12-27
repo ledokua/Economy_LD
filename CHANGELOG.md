@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.18 — sales history for shop owners, old transactions deleted
+
+- **The first start deletes transactions older than 40 days, for good.** Copy `economy_ld.db` first (server stopped).
+  New config key `history.keepDays` (40; 7–3650, 0 = keep everything; a wrong value logs an error and deletes nothing); the pass runs at server start and once a day,
+  in batches, and logs how many rows went. It covers `transactions` and the new `shop_sales` only: balances, auctions,
+  mail, daily sell counts and payment ids stay.
+- **SALES** button in a player shop's sidebar, for its owner: the newest 100 trades (time, item, count, player, coins)
+  and what the shop earned and paid out over the last 7 days. New table `shop_sales`, written with each trade; trades
+  from before 1.0.18 aren't in it, since the old log has neither the item nor the shop.
+- A 1.0.17 client works with a 1.0.18 server, and the other way round; the SALES button shows only when both have it.
+
 ## 1.0.17 — admin shop header
 
 - An admin shop's header said PLAYER SHOP; it now says SERVER SHOP (Ukrainian: КРАМНИЦЯ СЕРВЕРА).

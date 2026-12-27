@@ -6,6 +6,7 @@ public final class EconomyConfig {
     public Auction auction = new Auction();
     public Mail mail = new Mail();
     public Shop shop = new Shop();
+    public History history = new History();
 
     public void sanitize() {
         if (sqlite == null) {
@@ -23,11 +24,30 @@ public final class EconomyConfig {
         if (shop == null) {
             shop = new Shop();
         }
+        if (history == null) {
+            history = new History();
+        }
         sqlite.sanitize();
         currency.sanitize();
         auction.sanitize();
         mail.sanitize();
         shop.sanitize();
+        history.sanitize();
+    }
+
+    /** The transaction log and the shops' sales history. */
+    public static final class History {
+        /** Shortest time rows are kept (days), so a typo such as 1 can't wipe nearly the whole log. */
+        public static final int MIN_KEEP_DAYS = 7;
+        /**
+         * How long rows of {@code transactions} (/eco history) and {@code shop_sales} are kept (days, 7–3650); older ones
+         * are deleted for good at server start and once a day. 0 keeps everything.
+         */
+        public int keepDays = 40;
+
+        private void sanitize() {
+            keepDays = keepDays <= 0 ? 0 : Math.max(MIN_KEEP_DAYS, Math.min(3650, keepDays));
+        }
     }
 
     /** Mail: rewards, auction results, payments and staff messages, read in Eden_LD's Mail tab. */

@@ -14,6 +14,9 @@ import java.util.UUID;
 public class AuctionExpiryTicker {
     private int auctionTickCounter = 0;
     private int cleanupTickCounter = 0;
+    /** Once a day (24 h of ticks); the pass at server start is EconomyManager's. */
+    private static final int HISTORY_PRUNE_TICKS = 24 * 60 * 60 * 20;
+    private int historyTickCounter = 0;
     /** The pass runs every second, so a failing database logs its stack trace once, not every second. */
     private volatile boolean expiryFailing;
 
@@ -50,6 +53,11 @@ public class AuctionExpiryTicker {
                 EconomyLdMod.LOGGER.warn("Expired mail cleanup failed", e);
                 return null;
             });
+        }
+
+        if (++historyTickCounter >= HISTORY_PRUNE_TICKS) {
+            historyTickCounter = 0;
+            EconomyManager.getInstance().pruneOldHistory();
         }
     }
 }

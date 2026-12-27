@@ -1,7 +1,9 @@
 package net.ledok.economy_ld.client.screen;
 
+import net.ledok.economy_ld.network.packet.s2c.ShopSalesS2CPacket;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.minecraft.client.resources.language.I18n;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,6 +29,9 @@ public final class ShopClientState {
     /** The shop whose screen is open (zero: none known); syncs for any other shop are ignored. */
     private static final AtomicReference<UUID> OPEN_SHOP_ID = new AtomicReference<>(new UUID(0L, 0L));
 
+    /** The last sales history the server sent; the open sales window takes it (null: none waiting). */
+    private static final AtomicReference<ShopSalesS2CPacket> SALES = new AtomicReference<>();
+
     private ShopClientState() {
     }
 
@@ -39,6 +44,7 @@ public final class ShopClientState {
         OPEN_BALANCE_BY_SHOP.clear();
         SOLD_TODAY.clear();
         ADMIN_COINS_BY_SHOP.clear();
+        SALES.set(null);
         LAST_SHOP_ID.set(new UUID(0L, 0L));
         SYNC_VERSION.set(0);
         OPEN_SHOP_ID.set(new UUID(0L, 0L));
@@ -57,6 +63,7 @@ public final class ShopClientState {
         OPEN_BALANCE_BY_SHOP.clear();
         SOLD_TODAY.clear();
         ADMIN_COINS_BY_SHOP.clear();
+        SALES.set(null);
         OPEN_SHOP_ID.set(shopId);
         LAST_SHOP_ID.set(shopId);
         SYNC_VERSION.incrementAndGet();
@@ -80,6 +87,16 @@ public final class ShopClientState {
         OPEN_BALANCE_BY_SHOP.put(shopId, openerBalance);
         LAST_SHOP_ID.set(shopId);
         SYNC_VERSION.incrementAndGet();
+    }
+
+    public static void setSales(ShopSalesS2CPacket sales) {
+        SALES.set(sales);
+    }
+
+    /** The sales history that arrived for this shop since the last call, if any. */
+    public static @Nullable ShopSalesS2CPacket takeSales(UUID shopId) {
+        ShopSalesS2CPacket sales = SALES.getAndSet(null);
+        return sales != null && sales.shopId().equals(shopId) ? sales : null;
     }
 
     /** Items the opener sold to this listing today. */

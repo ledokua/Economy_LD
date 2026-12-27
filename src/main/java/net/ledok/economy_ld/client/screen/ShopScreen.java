@@ -7,9 +7,12 @@ import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RestockListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.TakeStockC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.SellItemC2SPacket;
+import net.ledok.economy_ld.network.packet.c2s.ShopSalesC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.UpdateListingC2SPacket;
+import net.ledok.economy_ld.network.packet.s2c.ShopSalesS2CPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
 import net.ledok.economy_ld.shop.ShopListing;
+import net.ledok.economy_ld.shop.ShopSale;
 import net.ledok.economy_ld.util.CoinText;
 import net.ledok.vectorlib.client.canvas.CanvasGroup;
 import net.ledok.vectorlib.client.canvas.Icons;
@@ -104,6 +107,10 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
     private TextNode titleLabel, tagLabel, ownerLabel, countLabel, balanceLabel;
     private Button newListingButton;
     private @Nullable VirtualList<ShopListing> rowList;
+    /** Whether the sidebar shows SALES; known once the first sync says who may manage the shop. */
+    private boolean salesShown;
+    /** The open sales window's part that waits for the server's answer; null while the window is closed. */
+    private @Nullable Flex salesBody, salesPanel;
 
     public ShopScreen(ShopBrowseScreenHandler handler, Inventory inventory, Component title) {
         super(handler, inventory, title, VectorCanvas.create(700, 400), Placement.Screen.center());
@@ -211,6 +218,21 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
             if (cat == activeCat) b.style(BTN_PURPLE);
             sidebar.item(b);
         }
+        salesShown = canShowSales();
+        if (salesShown) {
+            sidebar.spacer();
+            Button sales = Button.of(90, I18n.get("economy_ld.screen.shop.btn.sales"), this::openSalesDialog);
+            sales.size(90, 18).tooltip(Component.translatable("economy_ld.screen.shop.btn.sales_tip"));
+            sales.sizing(Sizing.fill(), Sizing.content());
+            sidebar.item(sales);
+        }
+    }
+
+    /** Player shops only, for whoever manages them; an older server (before 1.0.18) keeps no sales history. */
+    private boolean canShowSales() {
+        UUID shopId = activeShopId();
+        return ShopClientState.canManage(shopId) && !ShopClientState.isAdminShop(shopId)
+                && ClientPlayNetworking.canSend(ShopSalesC2SPacket.TYPE);
     }
 
     // ---------------------------------------------------------------- content
@@ -237,6 +259,10 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
                 CoinText.amount(ShopClientState.openerBalance(shopId))));
 
         newListingButton.enabled(canManage);
+        if (salesShown != canShowSales()) {
+            rebuildSidebar(t);
+            LAYOUT.layout(canvas);
+        }
 
         float keepScroll = rowList != null ? rowList.scrollY() : 0;
         contentArea.clear();
@@ -902,6 +928,96 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         modal[0] = Modal.open(canvas, panel);
     }
 
+    // ---------------------------------------------------------------- sales history
+
+    private static final float SALE_ROW_H = 28;
+    private static final java.time.format.DateTimeFormatter SALE_TIME = java.time.format.DateTimeFormatter
+            .ofPattern("dd.MM HH:mm").withZone(java.time.ZoneId.systemDefault());
+
+    /** SALES: what players bought from and sold to this shop. Opens at once; the rows come with the server's answer. */
+    private void openSalesDialog() {
+        Theme t = canvas.theme();
+        Modal[] modal = new Modal[1];
+        Flex panel = dialogPanel(t, 560);
+        Flex head = Flex.row().alignItems(Align.CENTER);
+        head.sizing(Sizing.fill(), Sizing.content());
+        Flex ht = Flex.column().gap(3);
+        ht.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.title")).color(t.ink()));
+        ht.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.subtitle")).color(t.inkDim()).scale(0.75f));
+        head.item(ht);
+        head.spacer();
+        head.item(Button.icon(24, Icons::close, () -> modal[0].close()).size(24, 22));
+        panel.item(head);
+
+        Flex body = Flex.column().gap(6);
+        body.sizing(Sizing.fill(), Sizing.fixed(230));
+        body.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.loading")).color(t.inkDim()).scale(0.8f));
+        panel.item(body);
+
+        panel.layoutIn(-1, -1);
+        ShopClientState.takeSales(activeShopId()); // drop an answer to an earlier, closed window
+        modal[0] = Modal.open(canvas, panel);
+        salesBody = body;
+        salesPanel = panel;
+        modal[0].onClose(() -> {
+            if (salesBody == body) {
+                salesBody = null;
+                salesPanel = null;
+            }
+        });
+        ClientPlayNetworking.send(new ShopSalesC2SPacket());
+    }
+
+    private void fillSales(Flex body, ShopSalesS2CPacket sales) {
+        Theme t = canvas.theme();
+        body.clear();
+        Flex totals = Flex.row().gap(14).alignItems(Align.CENTER);
+        totals.sizing(Sizing.fill(), Sizing.content());
+        totals.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.last_days", sales.totalDays())).color(t.inkMid()).scale(0.8f));
+        totals.item(TextNode.of(Component.translatable("economy_ld.screen.shop.sales.earned", CoinText.amount(sales.earned())))
+                .color(buyColor(t)).scale(0.8f));
+        totals.item(TextNode.of(Component.translatable("economy_ld.screen.shop.sales.paid", CoinText.amount(sales.paid())))
+                .color(sellColor(t)).scale(0.8f));
+        body.item(totals);
+
+        if (sales.sales().isEmpty()) {
+            body.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.empty")).color(t.inkDim()).scale(0.8f));
+        } else {
+            VirtualList<ShopSale> list = new VirtualList<>(100, 100, SALE_ROW_H + 2, (sale, index, rowWidth) -> {
+                Flex row = buildSaleRow(t, sale, index);
+                row.layoutIn(rowWidth, SALE_ROW_H);
+                return row;
+            });
+            list.barWidth(10).wheelStep(SALE_ROW_H + 2);
+            list.sizing(Sizing.fill(), Sizing.expand());
+            body.item(list);
+            list.items(sales.sales());
+        }
+        if (sales.keepDays() > 0) {
+            body.item(TextNode.of(I18n.get("economy_ld.screen.shop.sales.kept", sales.sales().size(), sales.keepDays()))
+                    .color(t.inkDim()).scale(0.7f));
+        }
+    }
+
+    private Flex buildSaleRow(Theme t, ShopSale sale, int index) {
+        Flex row = Flex.row().gap(8).padding(Insets.of(2, 6)).alignItems(Align.CENTER)
+                .backgroundFill(index % 2 == 0 ? t.rowA() : t.rowB());
+        row.sizing(Sizing.fill(), Sizing.fixed(SALE_ROW_H));
+        row.item(cell(SALE_TIME.format(java.time.Instant.ofEpochSecond(sale.timestamp())), 66, t.inkMid()));
+        row.item(new BadgedItemNode(sale.item()));
+        String item = sale.item().isEmpty() ? I18n.get("economy_ld.screen.shop.sales.unknown_item")
+                : sale.item().getHoverName().getString();
+        Label what = cell(String.format(Locale.ROOT, "%,d × %s", sale.items(), item), 60, t.ink());
+        what.sizing(Sizing.expand(), Sizing.content());
+        row.item(what);
+        String player = sale.player().isEmpty() ? "?" : sale.player();
+        row.item(cell(I18n.get(sale.bought() ? "economy_ld.screen.shop.sales.bought_by"
+                : "economy_ld.screen.shop.sales.sold_by", player), 150, t.inkMid()));
+        Label coins = Label.of(100, Component.literal(sale.bought() ? "+" : "−").append(CoinText.amount(sale.coins())));
+        row.item(coins.color(sale.bought() ? buyColor(t) : sellColor(t)).scale(0.95f).align(TextNode.Align.RIGHT));
+        return row;
+    }
+
     // ---------------------------------------------------------------- remove confirm
 
     private void openRemoveConfirmDialog(ShopListing listing) {
@@ -1012,6 +1128,13 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         if (sv != lastSyncVersion) {
             lastSyncVersion = sv;
             refreshContent();
+        }
+        if (salesBody != null && salesPanel != null) {
+            ShopSalesS2CPacket sales = ShopClientState.takeSales(activeShopId());
+            if (sales != null) {
+                fillSales(salesBody, sales);
+                salesPanel.layoutIn(-1, -1);
+            }
         }
     }
 }

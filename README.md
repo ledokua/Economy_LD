@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.17. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.18. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -150,6 +150,7 @@ wallets with nothing taken in between.
 | **RESTOCK** | Owner | Moves items from your inventory into the listing's stock. `+16 / +32 / +64 / +128` chips and `ALL` |
 | **TAKE** | Owner | Moves stock back into your inventory — what the shop bought from players, or what's left — while the listing, its prices and limits stay. Up to what the stock holds and your inventory has room for |
 | **REMOVE** | Owner | Deletes the listing and hands the remaining stock back to you |
+| **SALES** (sidebar) | Owner | The shop's newest 100 trades since 1.0.18 — when, what, how many, who and the coins — with what it earned and paid out over the last 7 days. Trades are kept for `history.keepDays` (40) days |
 | **BUY** | Anyone else | One operation, or eight with shift. You pay `buy price × operations` and receive `per-op × operations` items; the owner's wallet is credited |
 | **SELL** | Anyone else | Your items are taken first, then the **owner's wallet** pays you. A broke owner's shop refuses the sale |
 | Break the block | Owner, or staff with `economy_ld.admin.shop.break` | Deletes the shop and its listings and hands the remaining stock to the owner — into their inventory when online, by mail for the rest or when offline. The block drops itself |
@@ -187,8 +188,8 @@ no shop equivalent.
 
 ## Admin shops
 
-An **Admin Shop Block** browses exactly like a player shop — it even keeps the "PLAYER SHOP" tag in its
-header; only the `OWNER · Server` line, the `∞` stock column and the missing RESTOCK button give it away.
+An **Admin Shop Block** browses exactly like a player shop; the "SERVER SHOP" tag and `OWNER · Server` line in
+its header, the `∞` stock column and the missing RESTOCK, TAKE and SALES buttons tell it apart.
 It has no owner, its stock is infinite, money players pay into it is destroyed, and money it pays out is
 created — a faucet and a sink, with no tax or budget setting of its own.
 
@@ -498,6 +499,7 @@ on the next load.
 | `shop.adminSellDailyCoins` | `0` | Most coins one player may earn per shop day selling to admin shops, all together. 0 = no cap. The LuckPerms meta `economy_ld.shop_daily_sell_coins` replaces it per group or player (read while they're online) |
 | `shop.maxListingsPerShop` | `48` | Most listings one shop may hold (1–256). A shop sends all its listings to a visitor in one packet, so this and the next key keep it under the network limit. Shops already above it keep their listings but can't add more |
 | `shop.maxListingItemBytes` | `16384` | Largest item a listing may hold, as its saved data in bytes (1024–32000); heavy books and lore are refused |
+| `history.keepDays` | `40` | How long transactions (`/eco history`) and shop sales are kept, in days (7–3650). Older rows are **deleted for good** at every server start and once a day. 0 keeps everything |
 
 Percentages use integer division, so they round down to nothing on small amounts: at the default 5% fee,
 anything listed under 20 LC is listed free.
@@ -509,7 +511,7 @@ running and shows the error. A missing file is still created with defaults.
 ## Storage and backups
 
 Everything except a shop block's own id, owner UUID and admin flag lives in the database — balances, shops,
-listings, auctions, bids, mail and the transaction log. Eleven tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
+listings, auctions, bids, mail and the transaction log. Thirteen tables are created on first start (the old `pending_deliveries` inbox table is dropped), and
 columns added by later versions are patched in automatically, so upgrading the mod needs no manual SQL.
 
 The data lives in one SQLite file, `<game directory>/economy_ld.db` — the server root on a dedicated server,
@@ -535,9 +537,43 @@ is around 15 MB, since it carries native binaries for every platform. MariaDB su
     WAL as well, run `PRAGMA journal_mode = DELETE;` on the stopped database (e.g. `sqlite3 economy_ld.db`).
 - **Back up before every mod update.** Schema changes are applied in place on first start, with no version
   marker and no rollback; downgrading to an older jar is only safe from a backup taken beforehand.
-- **Two tables grow forever.** Nothing prunes `transactions`, and `auctions` keeps every sold, expired and
-  canceled row, because settlement only flips a status column. Indexes on listings by shop, auctions by
-  status and end time, and transactions by player keep the lookups fast as they grow. Removing a shop
+- **Old transactions are deleted (since 1.0.18).** Rows of `transactions` and `shop_sales` older than
+  `history.keepDays` (40) days go at server start and once a day, and the log says how many. It can't be undone:
+  the first start of 1.0.18 deletes everything older, so copy the database first, or set
+  `"history": {"keepDays": 0}` in `config/economy_ld.json` before that start.
+  - *Switch it off:* `history.keepDays` = 0 keeps everything. Set it before the start; for a running server, change it
+    and run `/eco reload`.
+  - *Count first:* run this on a copy of the database (a copy taken from a running server needs its `-wal` and `-shm`
+    files beside it), for example with `sqlite3 economy_ld-copy.db`. Replace 40 with your `history.keepDays`. The
+    count grows a little until the start, as more rows pass the limit.
+
+    ```sql
+    SELECT COUNT(*) AS will_go, (SELECT COUNT(*) FROM transactions) AS all_rows,
+           date(MIN(timestamp), 'unixepoch') AS oldest
+    FROM transactions WHERE timestamp < strftime('%s', 'now') - 40 * 86400;
+    ```
+
+    From 1.0.18 on, the same query with `shop_sales` in place of `transactions` (both times) counts the shop trades;
+    before that the table doesn't exist.
+  - *Deleted:* old rows of `transactions` (every type) and `shop_sales`, and nothing else. `/eco history`, a shop's
+    SALES window and Eden_LD's player page show what is left; the first two always go back equally far.
+  - *Never deleted by it:* balances, shops, listings and stock, auctions (finished ones too), mail and its items,
+    expired mail items that `/eco expired` can restore, daily sell counts, auction bonuses and payment ids. Open
+    Duels_LD wagers are in Duels_LD's own file.
+  - *Wrong values:* 0 or a negative number deletes nothing, 1–6 count as 7, more than 3650 counts as 3650. Anything
+    that isn't a whole number (`"forty"`, `40.5`, `null`) deletes nothing either: the server starts normally, logs one
+    ERROR with the key and the value at each start and `/eco reload`, and leaves the value in the file to be fixed.
+    This is special to this key. A wrong value of another key, or a file that isn't valid JSON (a missing comma or
+    quote), still stops the server at startup, as described under the config table.
+  - *Load:* it runs on the database thread in batches of 2,000 rows per table, and payments run between the batches;
+    the server thread never waits for it.
+  - *Duels_LD before 1.19* finds an interrupted wager payment by its row in this log. If one stayed unsettled for
+    longer than `history.keepDays`, it would look as if the coins were never taken and wouldn't be refunded. Duels_LD
+    looks within minutes, so settle anything `/duel wager settle` still holds. 1.19 and newer use payment ids and
+    aren't affected.
+- **`auctions` grows forever.** It keeps every sold, expired and canceled row, because settlement only flips a
+  status column. Indexes on listings by shop, auctions by status and end time, and transactions by player keep the
+  lookups fast. Removing a shop
   deletes its listings in the same transaction (foreign keys are also enforced since 1.0.10).
 - **A wallet holds at most 10^15 LC.** Credits stop there, and a single `/eco give`, `/eco set` or quest
   reward above it is refused — far beyond any real economy, but it keeps the arithmetic from overflowing.
@@ -570,7 +606,7 @@ that same database.
 | Client settings | `config/economy_ld-client.json` on each player's own game — the screen theme |
 | SQLite database | `economy_ld.db` (the `sqlite.file` key) — in the server root, or in the world's save folder in single player |
 | Shop ownership | The shop block's own NBT — its shop id, owner and admin flag |
-| Everything else | The database: `wallets`, `shops`, `shop_listings`, `auctions`, `pending_deliveries`, `player_auction_limits`, `transactions` |
+| Everything else | The database: `wallets`, `shops`, `shop_listings`, `auctions`, `pending_deliveries`, `player_auction_limits`, `transactions`, `shop_sales`, `payment_ids` |
 | Languages | English and Ukrainian, bundled |
 
 ## Troubleshooting
@@ -600,8 +636,8 @@ An honest list of the sharp edges in this version:
 - **An auction with a bid can never be canceled**, by anyone, including operators.
 - **Admin shops have no budget or tax.** Money paid to one is destroyed and money paid out is created.
 - **Timed-out auction payouts are mailed to the seller**, where they can expire; buyouts pay the wallet.
-- **Players cannot see their own history.** `/eco history` is operator-only, so a shop owner has no way to
-  audit what sold or to whom — the toast is the only record they get.
+- **Players see only their shops' history.** The SALES window covers trades at their own player shops; the rest of
+  the log (`/eco history`) is operator-only.
 - **Nothing is ever cleaned up for a player who leaves for good.** Their wallet, shops, listings, auctions
   and mail persists, and their shop blocks keep trading into a wallet nobody will spend.
 - **`currency.symbol` only reaches command replies and the FTB Quests reward label.** Everything drawn on

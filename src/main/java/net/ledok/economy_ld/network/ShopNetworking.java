@@ -9,10 +9,12 @@ import net.ledok.economy_ld.network.packet.c2s.BuyItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RestockListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.SellItemC2SPacket;
+import net.ledok.economy_ld.network.packet.c2s.ShopSalesC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.TakeStockC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.UpdateListingC2SPacket;
 import net.ledok.economy_ld.network.packet.s2c.EcoNoticeS2CPacket.Severity;
 import net.ledok.economy_ld.network.packet.s2c.ShopListingsSyncS2CPacket;
+import net.ledok.economy_ld.network.packet.s2c.ShopSalesS2CPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
 import net.ledok.economy_ld.shop.ShopListing;
 import net.ledok.economy_ld.util.ActionLimiter;
@@ -45,6 +47,8 @@ public final class ShopNetworking {
         PayloadTypeRegistry.playC2S().register(RemoveListingC2SPacket.TYPE, RemoveListingC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(RestockListingC2SPacket.TYPE, RestockListingC2SPacket.CODEC);
         PayloadTypeRegistry.playC2S().register(TakeStockC2SPacket.TYPE, TakeStockC2SPacket.CODEC);
+        PayloadTypeRegistry.playC2S().register(ShopSalesC2SPacket.TYPE, ShopSalesC2SPacket.CODEC);
+        PayloadTypeRegistry.playS2C().register(ShopSalesS2CPacket.TYPE, ShopSalesS2CPacket.CODEC);
     }
 
     // Receiver bodies already run on the server thread; only DB future callbacks hop back with execute().
@@ -355,6 +359,31 @@ public final class ShopNetworking {
                                     mailedItems(context.server(), player, listing.itemStack(), mailed);
                                     syncShop(player, menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
                                 }));
+                    }));
+        });
+
+        // SALES: what the shop sold and bought, for whoever may manage it. Read only; the shop comes from the open menu.
+        ServerPlayNetworking.registerGlobalReceiver(ShopSalesC2SPacket.TYPE, (payload, context) -> {
+            if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)
+                    || !EconomyManager.getInstance().acceptsActionFrom(context.player())) {
+                return;
+            }
+            ServerPlayer player = context.player();
+            ShopBrowseScreenHandler menu = activeMenu(player);
+            if (!canManage(player, menu) || menu.isAdminShop()) {
+                return;
+            }
+            UUID shopId = menu.getShopId();
+            EconomyManager.getInstance().getShopSales(shopId).whenComplete((sales, error) ->
+                    EconomyManager.onServer(context.server(), () -> {
+                        if (error != null) {
+                            failed(player, error, "Failed to load the sales of shop " + shopId);
+                            return;
+                        }
+                        if (activeMenu(player) == menu) {
+                            ServerPlayNetworking.send(player, new ShopSalesS2CPacket(shopId, EconomyManager.SHOP_SALES_TOTAL_DAYS,
+                                    sales.earned(), sales.paid(), EconomyManager.getInstance().getConfig().history.keepDays, sales.sales()));
+                        }
                     }));
         });
 

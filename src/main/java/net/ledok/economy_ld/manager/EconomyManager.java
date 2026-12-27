@@ -111,6 +111,29 @@ public final class EconomyManager {
             logger.warn("Failed to prune old daily shop sales", e);
             return 0;
         });
+        pruneOldHistory();
+    }
+
+    /**
+     * Deletes transactions and shop sales older than {@code history.keepDays} (0: keeps everything), in batches on the
+     * database thread. Runs at server start and once a day.
+     */
+    public CompletableFuture<Void> pruneOldHistory() {
+        EconomyDatabase db = database;
+        int days = config.history.keepDays;
+        if (db == null || days <= 0) {
+            return CompletableFuture.completedFuture(null);
+        }
+        long before = System.currentTimeMillis() / 1000L - days * 86_400L;
+        return net.ledok.economy_ld.db.HistoryPruner.run(db, before, () -> stopping).handle((deleted, e) -> {
+            if (e != null) {
+                logger.warn("Deleting transactions older than {} days failed; the next pass tries again", days, e);
+            } else if (deleted.transactions() > 0 || deleted.shopSales() > 0) {
+                logger.info("Deleted {} transactions and {} shop sales older than {} days (history.keepDays)",
+                        deleted.transactions(), deleted.shopSales(), days);
+            }
+            return null;
+        });
     }
 
     /** Whether a server is running and the database is open. */
@@ -247,6 +270,17 @@ public final class EconomyManager {
 
     public CompletableFuture<OptionalLong> getBalanceByUsername(String username) {
         return requireDatabase().getBalanceByUsername(username);
+    }
+
+    /** Newest trades a shop's sales window shows. */
+    public static final int SHOP_SALES_SHOWN = 100;
+    /** Days behind the earned / paid totals of a shop's sales window. */
+    public static final int SHOP_SALES_TOTAL_DAYS = 7;
+
+    /** A player shop's newest trades and its totals of the last {@link #SHOP_SALES_TOTAL_DAYS} days (1.0.18). */
+    public CompletableFuture<EconomyDatabase.ShopSales> getShopSales(UUID shopId) {
+        return requireDatabase().getShopSales(shopId, SHOP_SALES_SHOWN,
+                System.currentTimeMillis() / 1000L - SHOP_SALES_TOTAL_DAYS * 86_400L);
     }
 
     public CompletableFuture<Optional<UUID>> getUuidByUsername(String username) {

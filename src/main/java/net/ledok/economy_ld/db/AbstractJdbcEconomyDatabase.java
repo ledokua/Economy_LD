@@ -148,6 +148,22 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             applied_at  BIGINT NOT NULL
                         )
                         """);
+                // 1.0.18: each trade at a player shop, for the owner's sales history. Pruned with the transactions.
+                statement.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS shop_sales (
+                            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                            shop_id     VARCHAR(36) NOT NULL,
+                            bought      TINYINT(1) NOT NULL,
+                            player_uuid VARCHAR(36) NOT NULL,
+                            item_nbt    TEXT NOT NULL,
+                            items       BIGINT NOT NULL,
+                            coins       BIGINT NOT NULL,
+                            timestamp   BIGINT NOT NULL
+                        )
+                        """);
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_sales_shop ON shop_sales (shop_id)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_sales_time ON shop_sales (timestamp)");
+                statement.executeUpdate("CREATE INDEX IF NOT EXISTS transactions_time ON transactions (timestamp)");
                 // Lookups that run on every shop open, every expiry pass (each second) and every
                 // history query; without them each one scans a table that only grows.
                 statement.executeUpdate("CREATE INDEX IF NOT EXISTS shop_listings_shop ON shop_listings (shop_id)");
@@ -1102,6 +1118,9 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         }
                     }
                     insertTransaction(conn, "SHOP_BUY", buyerUuid, ownerUuid, total, items + " items");
+                    if (!adminShop) {
+                        insertShopSale(conn, listingId, true, buyerUuid, items, total);
+                    }
 
                     conn.commit();
                     return true;
@@ -1224,6 +1243,9 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         }
                     }
                     insertTransaction(conn, "SHOP_SELL", ownerUuid, sellerUuid, total, items + " items");
+                    if (!adminShop) {
+                        insertShopSale(conn, listingId, false, sellerUuid, items, total);
+                    }
 
                     conn.commit();
                     return true;
@@ -2363,6 +2385,139 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 throw new RuntimeException("Failed to prune daily shop sales", e);
             }
         }, executor);
+    }
+
+    /** Longest item data a sale row keeps (characters); a bigger item is stored as its type and name only. */
+    private static final int MAX_SALE_ITEM_CHARS = 2048;
+
+    /** Writes one trade at a player shop, inside the trade's own transaction. */
+    private void insertShopSale(Connection conn, UUID listingId, boolean bought, UUID player, long items, long coins)
+            throws SQLException {
+        String shopId;
+        String itemNbt;
+        try (PreparedStatement ps = conn.prepareStatement("SELECT shop_id, item_nbt FROM shop_listings WHERE id = ?")) {
+            ps.setString(1, listingId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return;
+                }
+                shopId = rs.getString("shop_id");
+                itemNbt = rs.getString("item_nbt");
+            }
+        }
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO shop_sales (shop_id, bought, player_uuid, item_nbt, items, coins, timestamp)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """)) {
+            ps.setString(1, shopId);
+            ps.setInt(2, bought ? 1 : 0);
+            ps.setString(3, player.toString());
+            ps.setString(4, saleItem(itemNbt));
+            ps.setLong(5, items);
+            ps.setLong(6, coins);
+            ps.setLong(7, System.currentTimeMillis() / 1000L);
+            ps.executeUpdate();
+        }
+    }
+
+    /** The item data kept with a sale: a listing's item can be 32 KB, which would add up over thousands of rows. */
+    private static String saleItem(String itemNbt) {
+        if (itemNbt == null) {
+            return "";
+        }
+        if (itemNbt.length() <= MAX_SALE_ITEM_CHARS) {
+            return itemNbt;
+        }
+        try {
+            ItemStack full = ItemStackSerializationUtil.fromBase64(itemNbt);
+            ItemStack small = new ItemStack(full.getItem());
+            var name = full.get(net.minecraft.core.component.DataComponents.CUSTOM_NAME);
+            if (name != null) {
+                small.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, name);
+            }
+            String encoded = ItemStackSerializationUtil.toBase64(small);
+            return encoded.length() <= MAX_SALE_ITEM_CHARS ? encoded
+                    : ItemStackSerializationUtil.toBase64(new ItemStack(full.getItem()));
+        } catch (RuntimeException e) {
+            return ""; // the history must never stop a sale
+        }
+    }
+
+    @Override
+    public CompletableFuture<ShopSales> getShopSales(UUID shopId, int limit, long totalsSince) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                List<net.ledok.economy_ld.shop.ShopSale> sales = new ArrayList<>();
+                try (PreparedStatement ps = conn.prepareStatement("""
+                        SELECT s.bought, s.item_nbt, s.items, s.coins, s.timestamp, w.username
+                        FROM shop_sales s
+                        LEFT JOIN wallets w ON w.uuid = s.player_uuid
+                        WHERE s.shop_id = ?
+                        ORDER BY s.id DESC LIMIT ?
+                        """)) {
+                    ps.setString(1, shopId.toString());
+                    ps.setInt(2, Math.max(1, Math.min(200, limit)));
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            String name = rs.getString("username");
+                            sales.add(new net.ledok.economy_ld.shop.ShopSale(rs.getInt("bought") != 0, name == null ? "" : name,
+                                    readSaleItem(rs.getString("item_nbt")), rs.getLong("items"), rs.getLong("coins"),
+                                    rs.getLong("timestamp")));
+                        }
+                    }
+                }
+                long earned = 0L;
+                long paid = 0L;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT bought, SUM(coins) AS total FROM shop_sales WHERE shop_id = ? AND timestamp >= ? GROUP BY bought")) {
+                    ps.setString(1, shopId.toString());
+                    ps.setLong(2, totalsSince);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            if (rs.getInt("bought") != 0) {
+                                earned = rs.getLong("total");
+                            } else {
+                                paid = rs.getLong("total");
+                            }
+                        }
+                    }
+                }
+                return new ShopSales(sales, earned, paid);
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to load the sales of shop " + shopId, e);
+            }
+        }, executor);
+    }
+
+    /** One item of a sale row; empty when its mod is gone or the data is damaged (the row is still shown). */
+    private static ItemStack readSaleItem(String itemNbt) {
+        try {
+            ItemStack stack = ItemStackSerializationUtil.fromBase64(itemNbt);
+            return stack.isEmpty() ? ItemStack.EMPTY : stack.copyWithCount(1);
+        } catch (RuntimeException e) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    @Override
+    public CompletableFuture<PrunedHistory> pruneHistory(long beforeSeconds, int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (Connection conn = connection()) {
+                return new PrunedHistory(pruneTable(conn, "transactions", beforeSeconds, limit),
+                        pruneTable(conn, "shop_sales", beforeSeconds, limit));
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to delete old transactions", e);
+            }
+        }, executor);
+    }
+
+    private static int pruneTable(Connection conn, String table, long beforeSeconds, int limit) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE id IN (SELECT id FROM " + table
+                + " WHERE timestamp < ? ORDER BY timestamp LIMIT ?)")) {
+            ps.setLong(1, beforeSeconds);
+            ps.setInt(2, Math.max(1, limit));
+            return ps.executeUpdate();
+        }
     }
 
     private void ensureColumnExists(Connection conn, String tableName, String columnName, String definition) throws SQLException {
