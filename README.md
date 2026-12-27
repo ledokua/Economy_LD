@@ -561,8 +561,8 @@ is around 15 MB, since it carries native binaries for every platform. MariaDB su
     expired mail items that `/eco expired` can restore, daily sell counts, auction bonuses and payment ids. Open
     Duels_LD wagers are in Duels_LD's own file.
   - *Wrong values:* 0 or a negative number deletes nothing, 1–6 count as 7, more than 3650 counts as 3650. Anything
-    that isn't a whole number (`"forty"`, `40.5`, `null`) deletes nothing either: the server starts normally, logs one
-    ERROR with the key and the value at each start and `/eco reload`, and leaves the value in the file to be fixed.
+    that isn't a whole number (`"forty"`, `40.5`, `null`) deletes nothing either: the server starts normally, logs an
+    ERROR with the key and the value (twice per start, once per `/eco reload`), and leaves the value in the file to be fixed.
     This is special to this key. A wrong value of another key, or a file that isn't valid JSON (a missing comma or
     quote), still stops the server at startup, as described under the config table.
   - *Load:* it runs on the database thread in batches of 2,000 rows per table, and payments run between the batches;
