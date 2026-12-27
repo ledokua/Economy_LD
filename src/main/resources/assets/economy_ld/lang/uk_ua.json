@@ -215,6 +215,7 @@
   "economy_ld.screen.shop.today": "Сьогодні: %s / %s",
   "economy_ld.screen.shop.daily_coins": "Продано адмін-крамницям сьогодні: %s / %s",
   "economy_ld.screen.shop.tag.player_shop": "КРАМНИЦЯ ГРАВЦЯ",
+  "economy_ld.screen.shop.tag.server_shop": "КРАМНИЦЯ СЕРВЕРА",
   "economy_ld.screen.shop.owner.server": "Сервер",
   "economy_ld.screen.shop.owner.unknown": "Невідомо",
   "economy_ld.screen.shop.owner_prefix": "ВЛАСНИК  ·  %s",

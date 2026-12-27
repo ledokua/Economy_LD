@@ -215,6 +215,7 @@
   "economy_ld.screen.shop.today": "Today: %s / %s",
   "economy_ld.screen.shop.daily_coins": "Sold to admin shops today: %s / %s",
   "economy_ld.screen.shop.tag.player_shop": "PLAYER SHOP",
+  "economy_ld.screen.shop.tag.server_shop": "SERVER SHOP",
   "economy_ld.screen.shop.owner.server": "Server",
   "economy_ld.screen.shop.owner.unknown": "Unknown",
   "economy_ld.screen.shop.owner_prefix": "OWNER  ·  %s",

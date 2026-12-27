@@ -101,7 +101,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         return net.minecraft.core.registries.BuiltInRegistries.ITEM.getKey(listing.itemStack().getItem()).toString();
     }
 
-    private TextNode titleLabel, ownerLabel, countLabel, balanceLabel;
+    private TextNode titleLabel, tagLabel, ownerLabel, countLabel, balanceLabel;
     private Button newListingButton;
     private @Nullable VirtualList<ShopListing> rowList;
 
@@ -161,7 +161,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         Flex title = Flex.column().gap(2);
         titleLabel = title.item(TextNode.of("").color(t.ink()));
         Flex sub = Flex.row().gap(6).alignItems(Align.CENTER);
-        sub.item(TextNode.of(I18n.get("economy_ld.screen.shop.tag.player_shop")).color(purple(t)).scale(0.75f));
+        tagLabel = sub.item(TextNode.of("").color(purple(t)).scale(0.75f));
         ownerLabel = sub.item(TextNode.of("").color(t.inkMid()).scale(0.75f));
         countLabel = sub.item(TextNode.of("").color(t.inkMid()).scale(0.75f));
         balanceLabel = sub.item(TextNode.of("").color(purple(t)).scale(0.75f));
@@ -228,6 +228,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
                 : ownerKnown ? I18n.get("economy_ld.screen.shop.title", owner)
                 : I18n.get("economy_ld.screen.shop.title.unknown"));
 
+        tagLabel.text(I18n.get(adminShop ? "economy_ld.screen.shop.tag.server_shop" : "economy_ld.screen.shop.tag.player_shop"));
         ownerLabel.text(I18n.get("economy_ld.screen.shop.owner_prefix", owner));
         countLabel.text(searchQuery.isBlank() && activeCat == ItemCategory.ALL
                 ? I18n.get("economy_ld.screen.shop.listings_count", all.size())
@@ -299,9 +300,9 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         plusBox.item(TextNode.of("+").color(0xFF7A95AF).scale(2));
         empty.item(plusBox);
         empty.item(TextNode.of(I18n.get("economy_ld.screen.shop.empty.title")).color(t.ink()));
-        empty.item(TextNode.of(I18n.get("economy_ld.screen.shop.empty.line1")).color(t.inkMid()).scale(0.8f));
-        empty.item(TextNode.of(I18n.get("economy_ld.screen.shop.empty.line2")).color(t.inkMid()).scale(0.8f));
-        if (canManage) {
+        if (canManage) { // a visitor can't add listings, so they don't get the hint how to
+            empty.item(TextNode.of(I18n.get("economy_ld.screen.shop.empty.line1")).color(t.inkMid()).scale(0.8f));
+            empty.item(TextNode.of(I18n.get("economy_ld.screen.shop.empty.line2")).color(t.inkMid()).scale(0.8f));
             Button cta = new Button(254, 36, Component.literal(I18n.get("economy_ld.screen.shop.btn.add_first")),
                     this::openItemPicker);
             cta.style(BTN_PURPLE);

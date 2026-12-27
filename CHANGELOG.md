@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.17 — admin shop header
+
+- An admin shop's header said PLAYER SHOP; it now says SERVER SHOP (Ukrainian: КРАМНИЦЯ СЕРВЕРА).
+- An empty shop only tells people who can manage it how to add a listing; visitors just see "No listings yet".
+- Client only. A 1.0.16 client or server works with a 1.0.17 one.
+
 ## 1.0.16 — payment ids: a retried payment is booked once (Duels_LD M-6)
 
 - New API for mods that retry a payment when they can't tell whether it went through (LeDok 2026-12-24):
