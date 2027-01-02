@@ -546,6 +546,26 @@ public final class MailSql {
         }
     }
 
+    /**
+     * Keeps the stock of a deleted shop listing whose item can't be read, as one row with its full count and a negative
+     * {@code mail_id} (it never was a mail). {@link #restoreExpiredItems} mails it once the item reads again.
+     */
+    static void keepShopStock(Connection conn, UUID owner, String itemNbt, long stock) throws SQLException {
+        int count = (int) Math.min(Integer.MAX_VALUE, stock);
+        try (PreparedStatement ps = conn.prepareStatement("""
+                INSERT INTO expired_mail_items (mail_id, player_uuid, mail_kind, mail_content, slot, item_nbt, count, expired_at)
+                VALUES ((SELECT MIN(0, COALESCE(MIN(mail_id), 0)) - 1 FROM expired_mail_items), ?, 'SHOP_STOCK', '{}', 0, ?, ?, ?)
+                """)) {
+            ps.setString(1, owner.toString());
+            ps.setString(2, itemNbt);
+            ps.setInt(3, count);
+            ps.setLong(4, now());
+            ps.executeUpdate();
+        }
+        EconomyLdMod.LOGGER.warn("Economy_LD: a removed shop listing of {} held {} of an item that can't be read; kept in "
+                + "expired_mail_items (/eco expired <player> restore, once its mod is back)", owner, count);
+    }
+
     /** One kept item of expired mail (audit M1); {@code itemNbt} as stored (base64). */
     public record ExpiredItem(long id, long mailId, String mailKind, String mailContent, String itemNbt, int count,
                               long expiredAt, @Nullable Long restoredAt) {
@@ -595,7 +615,25 @@ public final class MailSql {
         long now = now();
         String reason = "MAIL_RESTORED";
         int sent = 0;
+        List<Map.Entry<Long, List<Kept>>> mails = new ArrayList<>();
         for (Map.Entry<Long, List<Kept>> entry : byMail.entrySet()) {
+            if (entry.getKey() >= 0) {
+                mails.add(entry);
+                continue;
+            }
+            // Shop stock: one row can hold more than an inventory, so it is cut into mails that can be claimed.
+            for (Kept kept : entry.getValue()) {
+                ItemStack stack = decodeStored(kept.itemNbt(), ServerRegistryAccess.require(), "kept shop stock " + kept.rowId());
+                if (stack == null) {
+                    continue; // its mod is still missing: stays kept
+                }
+                int perMail = 36 * Math.max(1, stack.getMaxStackSize());
+                for (int left = kept.count(); left > 0; left -= perMail) {
+                    mails.add(Map.entry(entry.getKey(), List.of(new Kept(kept.rowId(), kept.itemNbt(), Math.min(left, perMail)))));
+                }
+            }
+        }
+        for (Map.Entry<Long, List<Kept>> entry : mails) {
             long id;
             try (PreparedStatement ps = conn.prepareStatement("""
                     INSERT INTO mail (kind, sender_name, sender_uuid, content, lc_amount, audience, audience_note,
@@ -647,7 +685,9 @@ public final class MailSql {
             EconomyLdMod.LOGGER.info("Economy_LD: restored {} item stack(s) of expired mail #{} to {} as mail #{}",
                     entry.getValue().size(), entry.getKey(), player, id);
         }
-        MailNotifier.markChanged(player);
+        if (sent > 0) {
+            MailNotifier.markChanged(player);
+        }
         return sent;
     }
 

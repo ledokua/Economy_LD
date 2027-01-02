@@ -68,6 +68,7 @@ public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
 
     /** The shared connection, with a {@code close()} that resets it instead of closing it. */
     private Connection borrowed(Connection real) {
+        boolean[] open = {false}; // a transaction was started here and neither committed nor rolled back yet
         return (Connection) Proxy.newProxyInstance(SqliteEconomyDatabase.class.getClassLoader(),
                 new Class<?>[]{Connection.class}, (proxy, method, args) -> {
                     String name = method.getName();
@@ -85,7 +86,23 @@ public final class SqliteEconomyDatabase extends AbstractJdbcEconomyDatabase {
                         return "SharedConnection[" + jdbcUrl + "]";
                     }
                     try {
-                        return method.invoke(real, args);
+                        if (name.equals("setAutoCommit")) {
+                            // JDBC commits whatever is open when autocommit comes back on. Every method here does that in
+                            // a finally block, which an Error reaches without a rollback: half a payment would be kept.
+                            if ((boolean) args[0] && open[0]) {
+                                open[0] = false;
+                                EconomyLdMod.LOGGER.warn("Economy database: a transaction ended without a commit; rolled back");
+                                real.rollback();
+                            }
+                            method.invoke(real, args);
+                            open[0] = !(boolean) args[0];
+                            return null;
+                        }
+                        Object result = method.invoke(real, args);
+                        if (name.equals("commit") || (name.equals("rollback") && (args == null || args.length == 0))) {
+                            open[0] = false;
+                        }
+                        return result;
                     } catch (InvocationTargetException e) {
                         throw e.getCause();
                     }

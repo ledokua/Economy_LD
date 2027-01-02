@@ -46,6 +46,8 @@ class HistoryPruneTest {
     static void bootstrap() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        net.ledok.economy_ld.util.ServerRegistryAccess.set(net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY));
     }
 
     @BeforeEach
@@ -210,8 +212,9 @@ class HistoryPruneTest {
         UUID shop = UUID.randomUUID();
         UUID listing = UUID.randomUUID();
         raw("INSERT INTO shops (id, owner_uuid, is_admin, world, x, y, z, created_at) VALUES (?, ?, 0, 'w', 0, 0, 0, 1)", shop.toString(), owner.toString());
-        raw("INSERT INTO shop_listings (id, shop_id, item_nbt, price_buy, price_sell, per_op, stock) VALUES (?, ?, 'x', 10, 6, 2, 1000)",
-                listing.toString(), shop.toString());
+        raw("INSERT INTO shop_listings (id, shop_id, item_nbt, price_buy, price_sell, per_op, stock) VALUES (?, ?, ?, 10, 6, 2, 1000)",
+                listing.toString(), shop.toString(), net.ledok.economy_ld.util.ItemStackSerializationUtil.toBase64(
+                        new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND)));
         for (int i = 1; i <= 12; i++) {
             if (i % 3 == 0) {
                 assertTrue(db.sellItem(listing, player, "Player", i, 2, 6L, "2026-12-27", 0L).join());

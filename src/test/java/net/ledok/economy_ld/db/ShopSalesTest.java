@@ -162,8 +162,11 @@ class ShopSalesTest {
 
     @Test
     void theHistorySurvivesARemovedListingAndAnUnreadableItem() throws SQLException {
-        UUID listing = listing(shop, "bm90IGFuIGl0ZW0=", 10L, null, 64L);
+        UUID listing = listing(shop, diamond, 10L, null, 64L);
         assertTrue(db.buyItem(listing, player, "Player", 1, 4, 10L).join());
+        try (var conn = db.connection(); var st = conn.createStatement()) {
+            st.executeUpdate("UPDATE shop_sales SET item_nbt = 'bm90IGFuIGl0ZW0='"); // its mod was removed since
+        }
         db.removeListing(listing).join();
 
         ShopSale sale = sales(shop).sales().get(0);

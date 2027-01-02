@@ -2,7 +2,7 @@ package net.ledok.economy_ld.screen;
 
 import net.ledok.economy_ld.block.ShopBlock;
 import net.ledok.economy_ld.block.ShopBlockEntity;
-import net.ledok.economy_ld.shop.ShopListing;
+import net.ledok.economy_ld.shop.ShownTerms;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.RegistryFriendlyByteBuf;
@@ -13,9 +13,6 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.UUID;
 
 public class ShopBrowseScreenHandler extends AbstractContainerMenu {
@@ -35,8 +32,7 @@ public class ShopBrowseScreenHandler extends AbstractContainerMenu {
     private final boolean ownerOrOperator;
     private final BlockPos blockPos;
     private final Player player;
-    private int page;
-    private List<ShopListing> listings = new ArrayList<>();
+    private final ShownTerms shownTerms = new ShownTerms();
 
     /** The client's menu, built from the open-screen packet; ownership and admin state come with the listing sync. */
     public ShopBrowseScreenHandler(int syncId, Inventory playerInventory, OpenData data) {
@@ -54,7 +50,6 @@ public class ShopBrowseScreenHandler extends AbstractContainerMenu {
         this.ownerOrOperator = ownerOrOperator;
         this.blockPos = blockPos;
         this.player = playerInventory.player;
-        this.page = 0;
     }
 
     @Override
@@ -104,19 +99,8 @@ public class ShopBrowseScreenHandler extends AbstractContainerMenu {
         return blockPos;
     }
 
-    public int getPage() {
-        return page;
-    }
-
-    public void setPage(int page) {
-        this.page = Math.max(0, page);
-    }
-
-    public void setListings(List<ShopListing> listings) {
-        this.listings = new ArrayList<>(listings);
-    }
-
-    public List<ShopListing> getListings() {
-        return Collections.unmodifiableList(listings);
+    /** Server side: the prices this player's screen shows, which is all a click may trade at. */
+    public ShownTerms shownTerms() {
+        return shownTerms;
     }
 }

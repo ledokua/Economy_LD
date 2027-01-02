@@ -810,6 +810,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 conn.setAutoCommit(false);
                 try {
                     List<ShopListing> listings = readListings(conn, shopId);
+                    keepUnreadableStock(conn, shopId, null);
                     try (PreparedStatement ps = conn.prepareStatement("DELETE FROM shop_listings WHERE shop_id = ?")) {
                         ps.setString(1, shopId.toString());
                         ps.executeUpdate();
@@ -900,7 +901,12 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                 List<ShopListing> listings = new ArrayList<>();
                 while (rs.next()) {
                     UUID id = UUID.fromString(rs.getString("id"));
-                    ItemStack stack = ItemStackSerializationUtil.fromBase64(rs.getString("item_nbt"));
+                    // An item that can't be read (its mod is gone, the row is corrupt) shows as an empty slot its owner can
+                    // remove; it must not lock the whole shop.
+                    ItemStack stack = readableItem(rs.getString("item_nbt"), id);
+                    if (stack == null) {
+                        stack = ItemStack.EMPTY;
+                    }
                     Long priceBuy = rs.getObject("price_buy") == null ? null : rs.getLong("price_buy");
                     Long priceSell = rs.getObject("price_sell") == null ? null : rs.getLong("price_sell");
                     int perOp = rs.getInt("per_op");
@@ -910,6 +916,36 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     listings.add(new ShopListing(id, shopId, stack, priceBuy, priceSell, perOp, buyCap, stock, dailyLimit));
                 }
                 return listings;
+            }
+        }
+    }
+
+    /** A listing's item; null when it can't be read (logged once). */
+    private static @Nullable ItemStack readableItem(String itemNbt, UUID listingId) {
+        return MailSql.decodeStored(itemNbt, net.ledok.economy_ld.util.ServerRegistryAccess.require(),
+                "shop listing " + listingId);
+    }
+
+    /**
+     * Before listings are deleted: the stock of those whose item can't be read goes to {@code expired_mail_items}, where
+     * {@code /eco expired <player> restore} mails it back once the item's mod is there again. Nobody can be handed it now.
+     */
+    private static void keepUnreadableStock(Connection conn, UUID shopId, @Nullable UUID listingId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT sl.id, sl.item_nbt, sl.stock, s.owner_uuid "
+                + "FROM shop_listings sl JOIN shops s ON s.id = sl.shop_id WHERE sl.shop_id = ? AND sl.stock > 0 "
+                + "AND s.owner_uuid IS NOT NULL" + (listingId == null ? "" : " AND sl.id = ?"))) {
+            ps.setString(1, shopId.toString());
+            if (listingId != null) {
+                ps.setString(2, listingId.toString());
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    UUID id = UUID.fromString(rs.getString("id"));
+                    if (readableItem(rs.getString("item_nbt"), id) == null) {
+                        MailSql.keepShopStock(conn, UUID.fromString(rs.getString("owner_uuid")), rs.getString("item_nbt"),
+                                rs.getLong("stock"));
+                    }
+                }
             }
         }
     }
@@ -926,6 +962,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         conn.rollback();
                         return Optional.<ShopListing>empty();
                     }
+                    keepUnreadableStock(conn, shopId, listingId);
                     try (PreparedStatement ps = conn.prepareStatement("DELETE FROM shop_listings WHERE id = ? AND shop_id = ?")) {
                         ps.setString(1, listingId.toString());
                         ps.setString(2, shopId.toString());
@@ -952,10 +989,17 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
     public CompletableFuture<Boolean> takeStock(UUID shopId, UUID listingId, long quantity) {
         return CompletableFuture.supplyAsync(() -> {
             try (Connection conn = connection();
+                 PreparedStatement item = conn.prepareStatement("SELECT item_nbt FROM shop_listings WHERE id = ?");
                  PreparedStatement ps = conn.prepareStatement("""
                          UPDATE shop_listings SET stock = stock - ?
                          WHERE id = ? AND shop_id = ? AND stock IS NOT NULL AND stock >= ?
                          """)) {
+                item.setString(1, listingId.toString());
+                try (ResultSet rs = item.executeQuery()) {
+                    if (!rs.next() || readableItem(rs.getString(1), listingId) == null) {
+                        return false; // nothing could be handed out for it
+                    }
+                }
                 ps.setLong(1, quantity);
                 ps.setString(2, listingId.toString());
                 ps.setString(3, shopId.toString());
@@ -1051,7 +1095,7 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                     Long stock;
                     boolean adminShop = false;
                     try (PreparedStatement q = conn.prepareStatement("""
-                            SELECT sl.price_buy, sl.per_op, sl.stock, s.is_admin
+                            SELECT sl.price_buy, sl.per_op, sl.stock, s.is_admin, sl.item_nbt
                             FROM shop_listings sl
                             JOIN shops s ON s.id = sl.shop_id
                             WHERE sl.id = ?
@@ -1070,9 +1114,13 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             perOp = Math.max(1, rs.getInt("per_op"));
                             stock = rs.getObject("stock") == null ? null : rs.getLong("stock");
                             adminShop = rs.getBoolean("is_admin");
+                            if (readableItem(rs.getString("item_nbt"), listingId) == null) {
+                                conn.rollback(); // the buyer would pay for nothing
+                                return false;
+                            }
                         }
                     }
-                    // Abort if the owner edited the deal between the buyer's sync and this purchase
+                    // Abort if the deal changed since the caller read it; what the buyer saw is checked by ShownTerms.
                     if (perOp != expectedPerOp || priceBuy != expectedPriceBuy) {
                         conn.rollback();
                         return false;
@@ -1091,7 +1139,8 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                         conn.rollback();
                         return false;
                     }
-                    if (!adminShop && stock != null && stock < items) {
+                    // A player shop without a stock number (no current path writes one) has nothing to sell.
+                    if (!adminShop && (stock == null || stock < items)) {
                         conn.rollback();
                         return false;
                     }
@@ -1427,6 +1476,9 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                             }
                         }
                     }
+                    if (hasBidder && bidderUuid.toString().equals(previousBidderRaw)) {
+                        bidderBalance += currentBid; // their held bid is refunded below, in this transaction
+                    }
                     if (bidderBalance < normalizedBid) {
                         conn.rollback();
                         return AuctionBidResult.rejected();
@@ -1544,6 +1596,9 @@ public abstract class AbstractJdbcEconomyDatabase implements EconomyDatabase {
                                 buyerBalance = rs.getLong("balance");
                             }
                         }
+                    }
+                    if (buyerUuid.toString().equals(previousBidderRaw)) {
+                        buyerBalance += currentBid; // their held bid is refunded below, in this transaction
                     }
                     if (buyerBalance < buyoutPrice) {
                         conn.rollback();

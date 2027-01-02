@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.19 — fixes from a full review
+
+- A shop trades only at the price on the player's screen; after an edit everyone who has the shop open gets the new
+  prices at once, and a click made on old ones says "Listing changed".
+- A database transaction that ends without a commit is rolled back, whatever went wrong inside it.
+- Shop stock of an item whose mod was removed is no longer lost when the listing or the shop is removed: it is kept for
+  the owner, and `/eco expired <player> restore` mails it once the mod is back. Such a listing can't be bought, and one
+  with damaged data no longer keeps the whole shop from opening.
+- Shop blocks are in the tags `create:non_breakable`, `create:non_movable` and `c:relocation_not_supported`.
+- New config key `auction.maxListingItemBytes` (65536; 1024-262144): larger items can't be auctioned. The
+  market list has a total size limit too.
+- Raising your own auction bid, or buying out an auction you lead, needs only the difference in your wallet.
+- Clicking the purse panel or a toast's close button no longer drops the stack on the cursor.
+- Opening the auction house twice in a row no longer leaves a window that ignores every click, and the server says so
+  when the auction house isn't open any more.
+- BID is off while the typed bid is too low (it was raised to the minimum without asking). The listing form stops at
+  3456 items per operation like the server, and the auction's item picker no longer counts worn armor and the off-hand.
+- A failing listener or mail extra handler of another mod is logged and skipped. `/eco take` reports success once the
+  coins are taken even if its log line fails. `/ah bonus_listing_limit` answers show their numbers.
+- No packet change: a 1.0.18 client works with a 1.0.19 server and the other way round. The last three screen fixes need
+  the new client.
+
 ## 1.0.18 — sales history for shop owners, old transactions deleted
 
 - **The first start deletes transactions older than 40 days, for good.** Copy `economy_ld.db` first (server stopped).

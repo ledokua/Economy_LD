@@ -183,7 +183,7 @@ public final class EcoAdminCommand {
         // Refused, not clamped, when the wallet would go over the cap (audit L8).
         resolved.thenCompose(target -> manager.giveWithinCap(target.uuid(), target.username(), amount)
                         .thenCompose(added -> Boolean.TRUE.equals(added)
-                                ? logQuietly("ADMIN_GIVE", target, amount, source).thenApply(v -> target)
+                                ? logQuietly("ADMIN_GIVE", null, target.uuid(), target.username(), amount, source).thenApply(v -> target)
                                 : CompletableFuture.completedFuture((KnownPlayers.Resolved) null)))
                 .whenComplete((target, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
@@ -204,12 +204,12 @@ public final class EcoAdminCommand {
      * The balance change has already committed, so a failed log line must not report the command as failed:
      * an admin who retries would give twice.
      */
-    private static CompletableFuture<Void> logQuietly(String type, KnownPlayers.Resolved target, long amount,
-                                                      CommandSourceStack source) {
+    private static CompletableFuture<Void> logQuietly(String type, java.util.UUID from, java.util.UUID to, String username,
+                                                      long amount, CommandSourceStack source) {
         return EconomyManager.getInstance()
-                .logTransaction(type, null, target.uuid(), amount, "by " + source.getTextName())
+                .logTransaction(type, from, to, amount, "by " + source.getTextName())
                 .exceptionally(e -> {
-                    EconomyLdMod.LOGGER.warn("Failed to log {} for {}", type, target.username(), e);
+                    EconomyLdMod.LOGGER.warn("Failed to log {} for {}", type, username, e);
                     return null;
                 });
     }
@@ -222,7 +222,7 @@ public final class EcoAdminCommand {
         EconomyManager manager = EconomyManager.getInstance();
         KnownPlayers.resolve(source, username).thenCompose(target -> manager.take(target.uuid(), target.username(), amount)
                         .thenCompose(success -> Boolean.TRUE.equals(success)
-                                ? manager.logTransaction("ADMIN_TAKE", target.uuid(), null, amount, "by " + source.getTextName()).thenApply(v -> success)
+                                ? logQuietly("ADMIN_TAKE", target.uuid(), null, target.username(), amount, source).thenApply(v -> success)
                                 : CompletableFuture.completedFuture(success)))
                 .whenComplete((success, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
@@ -246,7 +246,7 @@ public final class EcoAdminCommand {
         }
         EconomyManager manager = EconomyManager.getInstance();
         resolved.thenCompose(target -> manager.set(target.uuid(), target.username(), amount)
-                        .thenCompose(v -> logQuietly("ADMIN_SET", target, amount, source))
+                        .thenCompose(v -> logQuietly("ADMIN_SET", null, target.uuid(), target.username(), amount, source))
                         .thenApply(v -> target))
                 .whenComplete((target, error) -> EconomyManager.onServer(source.getServer(), () -> {
                     if (error != null) {
@@ -300,7 +300,7 @@ public final class EcoAdminCommand {
                     for (var item : items) {
                         String when = fmt.format(java.time.Instant.ofEpochSecond(item.expiredAt()));
                         Component name = itemName(source, item.itemNbt());
-                        source.sendSuccess(() -> Component.literal("[" + when + "] mail #" + item.mailId() + ": "
+                        source.sendSuccess(() -> Component.literal("[" + when + "] " + (item.mailId() < 0 ? "shop stock" : "mail #" + item.mailId()) + ": "
                                 + item.count() + " × ").append(name), false);
                     }
                     source.sendSuccess(() -> Component.translatable("economy_ld.command.eco.expired.hint", username), false);

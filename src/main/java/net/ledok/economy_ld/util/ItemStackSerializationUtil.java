@@ -38,6 +38,19 @@ public final class ItemStackSerializationUtil {
         }
     }
 
+    /** How many bytes an item's saved data takes (what a listing stores and sends to everyone who looks at it). */
+    public static int savedSize(ItemStack item, HolderLookup.Provider registryAccess) {
+        if (item.isEmpty() || !(item.copyWithCount(1).saveOptional(registryAccess) instanceof CompoundTag tag)) {
+            return 0;
+        }
+        try (ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+            NbtIo.write(tag, new java.io.DataOutputStream(bytes));
+            return bytes.size();
+        } catch (IOException e) {
+            return Integer.MAX_VALUE;
+        }
+    }
+
     public static ItemStack fromBase64(String encoded) {
         return fromBase64(encoded, ServerRegistryAccess.require());
     }

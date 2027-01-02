@@ -205,7 +205,8 @@ public class AuctionScreen extends CanvasScreen {
         bar.sizing(Sizing.fill(), Sizing.fixed(ACTION_H));
         balanceLabel = bar.item(Label.of(60, "").color(t.accent()).scale(0.85f));
         balanceLabel.sizing(Sizing.expand(), Sizing.content());
-        bidField = new NumberField(110, 1, null).range(1, Long.MAX_VALUE);
+        bidField = new NumberField(110, 1, v -> updateBidButton()).range(1, Long.MAX_VALUE);
+        bidField.onChange(s -> updateBidButton());
         bar.item(bidField.size(110, 22)).tooltip(Component.literal(I18n.get("economy_ld.screen.auction.dialog.bid.your_bid")));
         bidButton = Button.of(56, I18n.get("economy_ld.screen.auction.btn.bid"), this::bidOnSelected);
         bidButton.size(56, 22);
@@ -408,7 +409,6 @@ public class AuctionScreen extends CanvasScreen {
         boolean isMine = sel != null && myUuid != null && myUuid.equals(sel.sellerUuid());
         long remaining = sel == null ? 0 : sel.expiresAt() - System.currentTimeMillis() / 1000L;
         actionBarEnded = sel != null && remaining <= 0;
-        bidButton.enabled(sel != null && !isMine && remaining > 0);
         buyoutButton.enabled(sel != null && !isMine && sel.buyoutAvailable() && remaining > 0);
         cancelButton.enabled(sel != null && isMine);
         bidField.enabled(sel != null && !isMine && remaining > 0);
@@ -420,6 +420,18 @@ public class AuctionScreen extends CanvasScreen {
             bidField.range(minBid, maxBid).value(minBid);
         }
         if (sel == null) lastBidSeededFor = null;
+        updateBidButton();
+    }
+
+    /** BID only with a bid that can be placed as typed: the field would raise a lower one to the minimum unasked. */
+    private void updateBidButton() {
+        if (bidButton == null) {
+            return;
+        }
+        AuctionRecord sel = selected();
+        var player = Minecraft.getInstance().player;
+        bidButton.enabled(sel != null && (player == null || !player.getUUID().equals(sel.sellerUuid()))
+                && sel.expiresAt() - System.currentTimeMillis() / 1000L > 0 && !bidField.invalid());
     }
 
     private void bidOnSelected() {

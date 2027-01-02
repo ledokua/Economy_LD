@@ -6,6 +6,7 @@ import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.auction.AuctionBidResult;
 import net.ledok.economy_ld.auction.AuctionBuyoutResult;
 import net.ledok.economy_ld.auction.AuctionRecord;
+import net.ledok.economy_ld.auction.MarketSize;
 import net.ledok.economy_ld.manager.EconomyManager;
 import net.ledok.economy_ld.auction.AuctionViewers;
 import net.ledok.economy_ld.network.packet.c2s.AuctionClosedC2SPacket;
@@ -60,8 +61,38 @@ public final class AuctionNetworking {
      * (audit M4), and isn't sending actions faster than {@link ActionLimiter} allows (audit M2).
      */
     private static boolean mayAct(ServerPlayer player) {
-        return AuctionViewers.canAct(player) && ActionLimiter.allow(player, ActionLimiter.Kind.AUCTION)
-                && EconomyManager.getInstance().acceptsActionFrom(player);
+        if (!ActionLimiter.allow(player, ActionLimiter.Kind.AUCTION)) {
+            return false;
+        }
+        if (!AuctionViewers.canAct(player)) {
+            // The screen is still up on the client (they walked away from the block, say): don't leave them guessing.
+            playFail(player);
+            EcoNotices.toast(player, Severity.WARNING,
+                    Component.translatableWithFallback("economy_ld.screen.auction.toast.closed.title", "AUCTION HOUSE CLOSED"),
+                    Component.translatableWithFallback("economy_ld.screen.auction.toast.closed.body",
+                            "Close this window and open the auction house again."));
+            return false;
+        }
+        return EconomyManager.getInstance().acceptsActionFrom(player);
+    }
+
+    /** Item sizes of the running auctions; an auction's item never changes. */
+    private static final java.util.Map<java.util.UUID, Integer> ITEM_BYTES = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile int lastLeftOut;
+
+    /** The auctions one packet can carry: normally all of them (see {@link MarketSize}). Any thread. */
+    private static List<AuctionRecord> sendable(List<AuctionRecord> auctions, net.minecraft.core.RegistryAccess registries) {
+        ITEM_BYTES.keySet().retainAll(auctions.stream().map(AuctionRecord::id).collect(java.util.stream.Collectors.toSet()));
+        List<AuctionRecord> fitting = MarketSize.fitting(auctions, a -> ITEM_BYTES.computeIfAbsent(a.id(),
+                id -> MarketSize.ROW_BYTES + Math.min(1 << 30, net.ledok.economy_ld.util.ItemStackSerializationUtil
+                        .savedSize(a.itemStack(), registries))), MarketSize.MAX_BYTES);
+        int leftOut = auctions.size() - fitting.size();
+        if (leftOut != lastLeftOut) {
+            lastLeftOut = leftOut;
+            EconomyLdMod.LOGGER.warn("Auction house: {} of {} auctions are not shown, their items' data is too big for one "
+                    + "packet; they still end as usual", leftOut, auctions.size());
+        }
+        return fitting;
     }
 
     public static void registerServerReceivers() {
@@ -95,7 +126,7 @@ public final class AuctionNetworking {
                 .thenAccept(auctions -> manager.getBalance(player.getUUID(), player.getName().getString())
                         .thenAccept(balance -> EconomyManager.onServer(player.server, () ->
                                 ServerPlayNetworking.send(player, new AuctionListSyncS2CPacket(
-                                        auctions,
+                                        sendable(auctions, player.server.registryAccess()),
                                         balance,
                                         manager.getAuctionConfig_listingFeePercent()
                                 )))));
@@ -107,7 +138,8 @@ public final class AuctionNetworking {
      */
     public static void syncAuctionsToAll(MinecraftServer server) {
         EconomyManager manager = EconomyManager.getInstance();
-        manager.getActiveAuctions(server.registryAccess()).thenAccept(auctions -> EconomyManager.onServer(server, () -> {
+        manager.getActiveAuctions(server.registryAccess()).thenApply(all -> sendable(all, server.registryAccess()))
+                .thenAccept(auctions -> EconomyManager.onServer(server, () -> {
             for (java.util.UUID viewer : List.copyOf(AuctionViewers.viewers())) {
                 ServerPlayer player = server.getPlayerList().getPlayer(viewer);
                 if (player == null) {
@@ -151,6 +183,15 @@ public final class AuctionNetworking {
 
         int quantity = Math.max(1, Math.min(2304, payload.quantity()));
         Component itemName = EcoNotices.item(item);
+        if (net.ledok.economy_ld.util.ItemStackSerializationUtil.savedSize(item, player.registryAccess())
+                > manager.getConfig().auction.maxListingItemBytes) {
+            playFail(player);
+            EcoNotices.toast(player, Severity.ERROR,
+                    Component.translatable("economy_ld.screen.shop.toast.item_too_large.title"),
+                    Component.translatableWithFallback("economy_ld.screen.auction.toast.item_too_large.body",
+                            "%s carries too much data to be auctioned.", itemName));
+            return;
+        }
 
         // Take the items BEFORE creating the auction. Removal is synchronous on the
         // main thread, so a second place packet for the same items fails its removal

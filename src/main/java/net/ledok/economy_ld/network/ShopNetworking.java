@@ -17,6 +17,7 @@ import net.ledok.economy_ld.network.packet.s2c.ShopListingsSyncS2CPacket;
 import net.ledok.economy_ld.network.packet.s2c.ShopSalesS2CPacket;
 import net.ledok.economy_ld.screen.ShopBrowseScreenHandler;
 import net.ledok.economy_ld.shop.ShopListing;
+import net.ledok.economy_ld.util.ItemStackSerializationUtil;
 import net.ledok.economy_ld.util.ActionLimiter;
 import net.ledok.economy_ld.util.InventoryOps;
 import net.minecraft.network.chat.Component;
@@ -52,6 +53,9 @@ public final class ShopNetworking {
     }
 
     // Receiver bodies already run on the server thread; only DB future callbacks hop back with execute().
+    /** Most items one buy or sell operation may hold: an inventory and a half of stacks of 64. */
+    public static final int MAX_PER_OP = 3456;
+
     public static void registerServerReceivers() {
         ServerPlayNetworking.registerGlobalReceiver(BuyItemC2SPacket.TYPE, (payload, context) -> {
             if (!ActionLimiter.allow(context.player(), ActionLimiter.Kind.SHOP)
@@ -75,7 +79,8 @@ public final class ShopNetworking {
                         }
                         listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
                             Component item = EcoNotices.item(listing.itemStack());
-                            if (listing.priceBuy() == null || listing.priceBuy() > MAX_PRICE) {
+                            if (listing.priceBuy() == null || listing.priceBuy() > MAX_PRICE
+                                    || !menu.shownTerms().current(listing, System.currentTimeMillis())) {
                                 staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_changed", item);
                                 return;
                             }
@@ -130,7 +135,8 @@ public final class ShopNetworking {
                         }
                         listings.stream().filter(l -> l.id().equals(payload.listingId())).findFirst().ifPresentOrElse(listing -> {
                             Component item = EcoNotices.item(listing.itemStack());
-                            if (listing.priceSell() == null || listing.priceSell() > MAX_PRICE) {
+                            if (listing.priceSell() == null || listing.priceSell() > MAX_PRICE
+                                    || !menu.shownTerms().current(listing, System.currentTimeMillis())) {
                                 staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_changed", item);
                                 return;
                             }
@@ -206,7 +212,7 @@ public final class ShopNetworking {
             }
             // Bounds on what one shop sends its visitors in one packet (audit M5).
             var shopConfig = EconomyManager.getInstance().getConfig().shop;
-            if (savedSize(item, context.player()) > shopConfig.maxListingItemBytes) {
+            if (ItemStackSerializationUtil.savedSize(item, context.player().registryAccess()) > shopConfig.maxListingItemBytes) {
                 reject(context.player(), Severity.ERROR, "economy_ld.screen.shop.toast.item_too_large", EcoNotices.item(item));
                 return;
             }
@@ -268,6 +274,7 @@ public final class ShopNetworking {
                                             EcoNotices.toast(context.player(), Severity.SUCCESS, "economy_ld.screen.shop.toast.listing_updated",
                                                     EcoNotices.item(listing.itemStack()));
                                             syncShop(context.player(), menu.getShopId(), menu.isAdminShop(), menu.isOwnerOrOperator());
+                                            syncOtherVisitors(context.player(), menu.getShopId());
                                         })),
                                 () -> staleListing(context.player(), menu, "economy_ld.screen.shop.toast.listing_gone"));
                     }));
@@ -485,7 +492,19 @@ public final class ShopNetworking {
                         return;
                     }
                     sendListingsSync(player, payload);
+                    if (player.containerMenu instanceof ShopBrowseScreenHandler menu && shopId.equals(menu.getShopId())) {
+                        menu.shownTerms().shown(payload.listings(), System.currentTimeMillis());
+                    }
                 }));
+    }
+
+    /** After the terms of a shop changed: everyone else who has it open sees them too. */
+    private static void syncOtherVisitors(ServerPlayer actor, UUID shopId) {
+        for (ServerPlayer other : actor.server.getPlayerList().getPlayers()) {
+            if (other != actor && other.containerMenu instanceof ShopBrowseScreenHandler menu && shopId.equals(menu.getShopId())) {
+                syncShop(other, shopId, menu.isAdminShop(), menu.isOwnerOrOperator());
+            }
+        }
     }
 
     private record OwnerAndListings(String ownerLabel, List<net.ledok.economy_ld.shop.ShopListing> listings) {
@@ -604,20 +623,6 @@ public final class ShopNetworking {
         return error instanceof java.util.concurrent.CompletionException && error.getCause() != null ? error.getCause() : error;
     }
 
-    /** How many bytes an item's saved data takes (what a listing stores and sends to visitors). */
-    private static int savedSize(ItemStack item, ServerPlayer player) {
-        try {
-            if (!(item.copyWithCount(1).saveOptional(player.registryAccess()) instanceof net.minecraft.nbt.CompoundTag tag)) {
-                return 0;
-            }
-            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
-            net.minecraft.nbt.NbtIo.write(tag, new java.io.DataOutputStream(bytes));
-            return bytes.size();
-        } catch (java.io.IOException e) {
-            return Integer.MAX_VALUE;
-        }
-    }
-
     /**
      * Owner-only actions: a closed menu and a non-owner get different explanations. {@code isOwnerOrOperator()} is
      * checked live on the server (owner, or the staff node plus admin mode, see {@code ShopBlock.canManage}), so staff
@@ -689,7 +694,7 @@ public final class ShopNetworking {
     }
 
     private static int normalizePerOp(int raw) {
-        return Math.max(1, Math.min(3456, raw));
+        return Math.max(1, Math.min(MAX_PER_OP, raw));
     }
 
     private static Long normalizeCap(Long raw) {

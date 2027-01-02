@@ -1,6 +1,7 @@
 package net.ledok.economy_ld.client.screen;
 
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.ledok.economy_ld.network.ShopNetworking;
 import net.ledok.economy_ld.network.packet.c2s.AddListingC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.BuyItemC2SPacket;
 import net.ledok.economy_ld.network.packet.c2s.RemoveListingC2SPacket;
@@ -192,7 +193,6 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
             for (SortMode m : SortMode.values()) {
                 if (m.label().equals(v)) { sortMode = m; break; }
             }
-            menu.setPage(0);
             refreshContent();
         }));
         newListingButton = Button.of(120,
@@ -803,6 +803,7 @@ public class ShopScreen extends CanvasHandledScreen<ShopBrowseScreenHandler> {
         row2.sizing(Sizing.fill(), Sizing.content());
         fields[2] = dialogField(t, row2, I18n.get("economy_ld.screen.shop.field.per_op"),
                 I18n.get("economy_ld.screen.shop.field.per_op_hint"), perOp0, 1, Component.literal("x"), refreshPreview);
+        fields[2].input().range(1, ShopNetworking.MAX_PER_OP); // the server's limit, so the preview never promises more
         fields[3] = dialogField(t, row2, I18n.get("economy_ld.screen.shop.field.daily_limit"),
                 I18n.get(adminShop ? "economy_ld.screen.shop.field.daily_limit_hint_admin"
                         : "economy_ld.screen.shop.field.daily_limit_hint"), dailyLimit0, 0,

@@ -5,6 +5,7 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenMouseEvents;
+import net.ledok.economy_ld.util.ClickGuard;
 import net.ledok.economy_ld.EconomyLdMod;
 import net.ledok.economy_ld.client.screen.AuctionScreen;
 import net.ledok.economy_ld.client.screen.AuctionClientState;
@@ -33,9 +34,12 @@ public class EconomyLdModClient implements ClientModInitializer {
         EcoToasts.register(); // notice receiver + the HUD toast overlay shared by every screen
         InventoryPurse.register(); // the money bag button + withdraw panel in the survival inventory
         // Toast close buttons: overlays take no input, so clicks are checked before any screen handles them.
-        ScreenEvents.AFTER_INIT.register((client, screen, width, height) ->
-                ScreenMouseEvents.allowMouseClick(screen).register((s, mouseX, mouseY, button) ->
-                        !EcoToasts.onScreenClick(s, mouseX, mouseY, button)));
+        ScreenEvents.AFTER_INIT.register((client, screen, width, height) -> {
+            ClickGuard guard = new ClickGuard(); // so closing a toast never drops the carried stack
+            ScreenMouseEvents.allowMouseClick(screen).register((s, mouseX, mouseY, button) ->
+                    guard.press(button, EcoToasts.onScreenClick(s, mouseX, mouseY, button)));
+            ScreenMouseEvents.allowMouseRelease(screen).register((s, mouseX, mouseY, button) -> guard.release(button));
+        });
         ResourceLocation stackStage = ResourceLocation.fromNamespaceAndPath(EconomyLdMod.MOD_ID, "stack_stage");
         for (CoinItem coin : ModItems.COINS) {
             ItemProperties.register(coin, stackStage,
@@ -62,6 +66,9 @@ public class EconomyLdModClient implements ClientModInitializer {
             }
             if (v != lastOpenVersion) {
                 lastOpenVersion = v;
+                if (client.screen instanceof AuctionScreen) {
+                    return; // opened twice: replacing it would report the auction house closed to the server
+                }
                 client.setScreen(new AuctionScreen()); // VectorLib port (owo original: AuctionBrowseScreen)
             }
         });

@@ -7,7 +7,7 @@ every auction result, offline payment and other mods' reward arrives as a mail, 
 Balances live in a SQLite database, and money can leave the wallet as physical coins. Every screen is
 drawn with [VectorLib](../VectorLib), which ships inside the jar.
 
-> Status: 1.0.18. **The mod is required on the server and on every client** — a Fabric client
+> Status: 1.0.19. **The mod is required on the server and on every client** — a Fabric client
 > without it is disconnected at login. **Mail is deleted when it expires** (7 days for automatic mail by
 > default) with any unclaimed items; unclaimed coins in mail to named players go to their wallets first.
 > See [Mail](#mail).
@@ -491,6 +491,7 @@ on the next load.
 | `auction.accessMode` | `"both"` | `command` = `/ah` only, the block is dead; `block` = `/ah` needs `economy_ld.auction.remote`, while `/ah list`, `bids` and `cancel` stay open to everyone; `both` = no restriction |
 | `auction.antiSnipeWindowSeconds` | `60` | A bid inside this window extends the auction. 0 disables anti-snipe |
 | `auction.antiSnipeExtensionSeconds` | `120` | New end time is `now + max(window, extension)`. Setting it below the window does nothing |
+| `auction.maxListingItemBytes` | `65536` | Largest item that can be auctioned, as its saved data in bytes (1024–262144) |
 | `mail.maxItems` | `12` | Item slots a staff mail (Eden_LD's Moderation window) may carry, 1–36 so it can always be claimed |
 | `mail.maxExpiryDays` | `30` | The longest a staff mail may stay before it's deleted |
 | `mail.systemExpiryDays` | `7` | How long automatic mail (rewards, auction results, payments) stays |

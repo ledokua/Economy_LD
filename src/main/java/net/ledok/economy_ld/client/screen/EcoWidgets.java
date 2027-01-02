@@ -25,11 +25,11 @@ final class EcoWidgets {
         return I18n.get("economy_ld.screen.time.days_hours", sec / 86400, (sec % 86400) / 3600);
     }
 
-    /** Merges inventory stacks by item + components so the picker shows combined counts. */
+    /** Merges main inventory stacks by item + components so the picker shows combined counts. */
     static List<ItemStack> mergedInventoryStacks(Inventory inventory) {
         Map<String, ItemStack> merged = new LinkedHashMap<>();
-        for (int i = 0; i < inventory.getContainerSize(); i++) {
-            ItemStack stack = inventory.getItem(i);
+        // The 36 main slots, like the server: worn armor and the off-hand are never taken.
+        for (ItemStack stack : inventory.items) {
             if (stack.isEmpty()) continue;
             String key = stack.getItem().toString() + stack.getComponentsPatch();
             ItemStack existing = merged.get(key);

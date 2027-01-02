@@ -118,7 +118,7 @@ public final class EconomyMail {
         if (handler != null) {
             try {
                 return handler.describe(extra.data());
-            } catch (RuntimeException e) {
+            } catch (RuntimeException | LinkageError e) {
                 EconomyLdMod.LOGGER.warn("Mail extra handler {} can't describe '{}'", extra.type(), extra.data(), e);
             }
         }
@@ -137,7 +137,7 @@ public final class EconomyMail {
         }
         try {
             return handler.permanentlyRefused(extra.data());
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             EconomyLdMod.LOGGER.error("Mail extra handler {} failed checking '{}'", extra.type(), extra.data(), e);
             return false;
         }
@@ -164,7 +164,7 @@ public final class EconomyMail {
         }
         try {
             return handler.canClaim(player, extra.data());
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError e) {
             EconomyLdMod.LOGGER.error("Mail extra handler {} failed checking '{}'", extra.type(), extra.data(), e);
             return Component.translatable("economy_ld.mail.extra.unavailable");
         }
@@ -334,7 +334,13 @@ public final class EconomyMail {
                         // them back if they logged out or died during the database round trip.
                         for (MailAttachment item : mail.get().items()) {
                             items += item.count();
-                            dropped += InventoryOps.giveOrMail(player.server, player.getUUID(), item.stack(), item.count());
+                            try {
+                                dropped += InventoryOps.giveOrMail(player.server, player.getUUID(), item.stack(), item.count());
+                            } catch (RuntimeException | LinkageError e) {
+                                // One bad item must not take the claimed items after it along.
+                                EconomyLdMod.LOGGER.error("Mail #{}: couldn't give {} x{} to {}", mail.get().id(),
+                                        item.stack(), item.count(), player.getGameProfile().getName(), e);
+                            }
                         }
                         extras += giveExtras(player, mail.get());
                     }
@@ -366,7 +372,7 @@ public final class EconomyMail {
             if (live != null && handler != null && !permanentlyRefused(extra)) {
                 try {
                     outcome = handler.claim(live, extra.data());
-                } catch (RuntimeException e) {
+                } catch (RuntimeException | LinkageError e) {
                     EconomyLdMod.LOGGER.error("Mail extra handler {} failed giving '{}' to {}", extra.type(),
                             extra.data(), player.getGameProfile().getName(), e);
                 }

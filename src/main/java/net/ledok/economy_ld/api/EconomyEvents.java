@@ -14,6 +14,18 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public final class EconomyEvents {
     private EconomyEvents() {}
 
+    /** One mod's broken listener is logged and skipped: it must not stop the server tick or the listeners after it. */
+    private static <T> void each(List<T> listeners, java.util.function.Consumer<T> call) {
+        for (T listener : listeners) {
+            try {
+                call.accept(listener);
+            } catch (RuntimeException | LinkageError e) {
+                net.ledok.economy_ld.EconomyLdMod.LOGGER.error("An Economy_LD event listener failed: {}",
+                        listener.getClass().getName(), e);
+            }
+        }
+    }
+
     /** A player bought from a shop: {@code count} items for {@code price} total, already paid and delivered. */
     @FunctionalInterface
     public interface Purchase {
@@ -23,7 +35,7 @@ public final class EconomyEvents {
     public static final List<Purchase> PURCHASE = new CopyOnWriteArrayList<>();
 
     public static void firePurchase(ServerPlayer player, UUID shopId, boolean adminShop, ItemStack item, long count, long price) {
-        for (Purchase l : PURCHASE) l.onPurchase(player, shopId, adminShop, item, count, price);
+        each(PURCHASE, l -> l.onPurchase(player, shopId, adminShop, item, count, price));
     }
 
     /**
@@ -39,7 +51,7 @@ public final class EconomyEvents {
     public static final List<MailChanged> MAIL_CHANGED = new CopyOnWriteArrayList<>();
 
     public static void fireMailChanged(@org.jetbrains.annotations.Nullable UUID player) {
-        for (MailChanged l : MAIL_CHANGED) l.onMailChanged(player);
+        each(MAIL_CHANGED, l -> l.onMailChanged(player));
     }
 
     /**
@@ -54,6 +66,6 @@ public final class EconomyEvents {
     public static final List<CoinsMoved> COINS_MOVED = new CopyOnWriteArrayList<>();
 
     public static void fireCoinsMoved(UUID player) {
-        for (CoinsMoved l : COINS_MOVED) l.onCoinsMoved(player);
+        each(COINS_MOVED, l -> l.onCoinsMoved(player));
     }
 }

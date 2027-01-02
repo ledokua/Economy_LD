@@ -141,6 +141,11 @@ public final class EconomyConfig {
         // to antiSnipeExtensionSeconds from now (0 disables).
         public int antiSnipeWindowSeconds = 60;
         public int antiSnipeExtensionSeconds = 120;
+        /**
+         * Largest item that can be listed, as its saved data in bytes (1024-262144). Every auction travels to everyone
+         * who has the auction house open; auctions already running are kept.
+         */
+        public int maxListingItemBytes = 65536;
 
         private void sanitize() {
             listingFeePercent = Math.max(0, Math.min(100, listingFeePercent));
@@ -148,6 +153,7 @@ public final class EconomyConfig {
             defaultMaxListingsPerPlayer = Math.max(1, defaultMaxListingsPerPlayer);
             antiSnipeWindowSeconds = Math.max(0, Math.min(3600, antiSnipeWindowSeconds));
             antiSnipeExtensionSeconds = Math.max(0, Math.min(3600, antiSnipeExtensionSeconds));
+            maxListingItemBytes = Math.max(1024, Math.min(262144, maxListingItemBytes));
             if (accessMode == null) {
                 accessMode = "both";
             }

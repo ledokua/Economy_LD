@@ -75,8 +75,10 @@ public final class InventoryPurse {
                         panel.draw(graphics, mouseX, mouseY);
                     }
                 });
+                net.ledok.economy_ld.util.ClickGuard guard = new net.ledok.economy_ld.util.ClickGuard();
                 ScreenMouseEvents.allowMouseClick(screen).register((s, mouseX, mouseY, button) ->
-                        !(open && panel.mouseClicked(mouseX, mouseY, button)));
+                        guard.press(button, open && panel.mouseClicked(mouseX, mouseY, button)));
+                ScreenMouseEvents.allowMouseRelease(screen).register((s, mouseX, mouseY, button) -> guard.release(button));
                 ScreenMouseEvents.allowMouseScroll(screen).register((s, mouseX, mouseY, scrollX, scrollY) ->
                         !(open && panel.mouseScrolled(mouseX, mouseY, scrollX, scrollY)));
                 if (open) {
